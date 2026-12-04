@@ -834,6 +834,330 @@ export const publicLyricsPayloadSchema = z.object({
 export type PublicLyricLine = z.infer<typeof publicLyricLineSchema>;
 export type PublicLyricsPayload = z.infer<typeof publicLyricsPayloadSchema>;
 
+// ─── from controller/src/schemas/music-source.ts ─────────────────────────
+
+// Music-source selection (#692): which backend the station's Subsonic client
+// talks to. `navidrome` is the direct connection (setup-config.json's
+// `navidrome` block, unchanged); `router` sends every Subsonic call through the
+// SUB/WAVE music router, which answers from music-source plugins.
+//
+// Lives in setup-config.json beside the Navidrome password (per station, 0600),
+// because plugin config carries secrets too. Absent → `navidrome`, so an
+// upgrade is byte-identical.
+//
+// The router-status shapes mirror router/src/internal/routes.ts; change both
+// together. They are parsed leniently (.catch) because the router is a separate
+// process that may be a different version from this controller.
+
+export const MUSIC_MODES = ['navidrome', 'router'] as const;
+export type MusicMode = (typeof MUSIC_MODES)[number];
+
+/** Plugin names, as router/src/host/manifest.ts validates them. */
+export const MUSIC_PLUGIN_NAME_RE = /^[a-z][a-z0-9-]{1,31}$/;
+
+/** Most sources a merged set may hold. */
+export const MUSIC_SOURCES_MAX = 8;
+
+export const musicConfigValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+
+export const musicSourceEntrySchema = z.object({
+  plugin: z.string().regex(MUSIC_PLUGIN_NAME_RE, 'unknown plugin name'),
+  config: z.record(z.string(), musicConfigValueSchema).default({}),
+  /** Publish this source's native ids unprefixed (a Navidrome library keeping its ids). */
+  rawIds: z.boolean().optional(),
+});
+
+export type MusicSourceEntry = z.infer<typeof musicSourceEntrySchema>;
+
+/** The saved selection, read leniently: a damaged block degrades to direct Navidrome. */
+export const musicSelectionSchema = z
+  .object({
+    mode: z.enum(MUSIC_MODES).catch('navidrome'),
+    merge: z.boolean().catch(false),
+    sources: z.array(musicSourceEntrySchema).max(MUSIC_SOURCES_MAX).catch([]),
+  })
+  .catch({ mode: 'navidrome', merge: false, sources: [] });
+
+export type MusicSelection = z.infer<typeof musicSelectionSchema>;
+
+export const DEFAULT_MUSIC_SELECTION: MusicSelection = { mode: 'navidrome', merge: false, sources: [] };
+
+/**
+ * POST /settings/music-source and the onboarding `music` block. A secret left
+ * blank keeps the stored value, so the browser never needs the secret back.
+ * Strict: a body that would save something unusable is refused.
+ */
+export const musicSelectionPatchSchema = z
+  .object({
+    mode: z.enum(MUSIC_MODES),
+    merge: z.boolean().default(false),
+    sources: z.array(musicSourceEntrySchema).max(MUSIC_SOURCES_MAX).default([]),
+  })
+  .superRefine((v, ctx) => {
+    if (v.mode === 'router' && v.sources.length === 0) {
+      ctx.addIssue({ code: 'custom', path: ['sources'], message: 'choose a music source' });
+    }
+    if (!v.merge && v.sources.length > 1) {
+      ctx.addIssue({ code: 'custom', path: ['sources'], message: 'turn on merging to serve more than one source' });
+    }
+    if (v.sources.filter((s) => s.rawIds).length > 1) {
+      ctx.addIssue({ code: 'custom', path: ['sources'], message: 'only one source can keep its own ids' });
+    }
+    const names = v.sources.map((s) => s.plugin);
+    if (new Set(names).size !== names.length) {
+      ctx.addIssue({ code: 'custom', path: ['sources'], message: 'each source can only be added once' });
+    }
+  });
+
+export type MusicSelectionPatch = z.infer<typeof musicSelectionPatchSchema>;
+
+/** POST /settings/music-source/test — one draft source. */
+export const musicSourceTestSchema = musicSourceEntrySchema;
+
+// --- router status (GET /internal/status on the router) -------------------------
+
+export const musicConfigFieldSchema = z.object({
+  key: z.string(),
+  label: z.string(),
+  type: z.enum(['url', 'string', 'secret', 'number', 'boolean', 'select']).catch('string'),
+  required: z.boolean().optional(),
+  default: z.union([z.string(), z.number(), z.boolean()]).optional(),
+  options: z.array(z.object({ value: z.string(), label: z.string() })).optional(),
+  help: z.string().optional(),
+  placeholder: z.string().optional(),
+  env: z.string().optional(),
+  // Whether a change re-keys the source's track ids (router sdk/types.ts ConfigField).
+  affectsIds: z.boolean().optional(),
+});
+
+export type MusicConfigField = z.infer<typeof musicConfigFieldSchema>;
+
+export const musicCapabilitiesSchema = z.object({
+  sonicSimilarity: z.boolean().catch(false),
+  artists: z.boolean().catch(false),
+  artistInfo: z.boolean().catch(false),
+  similarSongs: z.boolean().catch(false),
+  topSongs: z.boolean().catch(false),
+  lyrics: z.boolean().catch(false),
+  stars: z.boolean().catch(false),
+  playlists: z.boolean().catch(false),
+  scrobble: z.boolean().catch(false),
+  scanStatus: z.boolean().catch(false),
+  stats: z.boolean().catch(false),
+});
+
+export type MusicCapabilities = z.infer<typeof musicCapabilitiesSchema>;
+
+export const musicHealthSchema = z.object({
+  state: z.enum(['healthy', 'unreachable', 'not-configured', 'error']).catch('error'),
+  error: z.string().optional(),
+  stats: z.object({ artists: z.number(), albums: z.number(), songs: z.number(), genres: z.number() }).optional(),
+  ms: z.number().optional(),
+});
+
+export const musicPluginInfoSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  description: z.string().catch(''),
+  version: z.string().catch(''),
+  apiVersion: z.number().catch(0),
+  idPrefix: z.string().catch(''),
+  builtin: z.boolean().catch(false),
+  homepage: z.string().nullable().catch(null),
+  config: z.array(musicConfigFieldSchema).catch([]),
+  envLocked: z.array(z.string()).catch([]),
+  error: z.string().nullable().catch(null),
+  // What the plugin supported the last time the router built it (active or
+  // tested); null when it has not been built since the router started.
+  capabilities: musicCapabilitiesSchema.nullable().catch(null),
+});
+
+export type MusicPluginInfo = z.infer<typeof musicPluginInfoSchema>;
+
+export const musicActiveSourceSchema = z.object({
+  plugin: z.string(),
+  label: z.string(),
+  idPrefix: z.string().catch(''),
+  rawIds: z.boolean().catch(false),
+  envLocked: z.array(z.string()).catch([]),
+  capabilities: musicCapabilitiesSchema,
+  health: musicHealthSchema,
+});
+
+// Which optional op each Subsonic endpoint leans on (router subsonic/coverage.ts),
+// for the admin service matrix.
+export const musicEndpointCoverageSchema = z.object({
+  endpoint: z.string(),
+  group: z.string().catch('Other'),
+  needs: musicCapabilitiesSchema.keyof().nullable().catch(null),
+  whenMissing: z.enum(['degraded', 'unsupported']).nullable().catch(null),
+  feature: z.string().optional(),
+});
+
+export type MusicEndpointCoverage = z.infer<typeof musicEndpointCoverageSchema>;
+
+export const routerStatusSchema = z.object({
+  router: z.object({ version: z.string(), apiVersion: z.number() }),
+  configured: z.boolean().catch(false),
+  merge: z.boolean().catch(false),
+  configError: z.string().nullable().catch(null),
+  plugins: z.array(musicPluginInfoSchema).catch([]),
+  active: z.array(musicActiveSourceSchema).catch([]),
+  // What the handlers see: the one active source, or the merged set (union of capabilities).
+  serving: z.object({ name: z.string(), label: z.string(), capabilities: musicCapabilitiesSchema }).nullable().catch(null),
+  endpoints: z.array(musicEndpointCoverageSchema).catch([]),
+});
+
+export type RouterStatus = z.infer<typeof routerStatusSchema>;
+
+export const routerTestResultSchema = z.object({
+  ok: z.boolean().catch(false),
+  state: z.enum(['healthy', 'unreachable', 'not-configured', 'error']).catch('error'),
+  error: z.string().optional(),
+  missing: z.array(z.string()).optional(),
+  stats: z.object({ artists: z.number(), albums: z.number(), songs: z.number(), genres: z.number() }).optional(),
+  capabilities: musicCapabilitiesSchema.optional(),
+  envLocked: z.array(z.string()).optional(),
+});
+
+export type RouterTestResult = z.infer<typeof routerTestResultSchema>;
+
+// --- router activity (GET /internal/activity on the router) -----------------------
+// The admin Music source page's Signal path monitor: recent Subsonic requests
+// and the source calls each made. Mirrors router/src/host/activity.ts, which
+// never records a query string, id or credential.
+
+export const routerActivityCallSchema = z.object({
+  source: z.string(),
+  op: z.string(),
+  ms: z.number().nullable().catch(null),
+  // `unsupported`: the source lacks the op and the handler degraded around it.
+  state: z.enum(['pending', 'ok', 'error', 'unsupported']).catch('error'),
+});
+
+export type RouterActivityCall = z.infer<typeof routerActivityCallSchema>;
+
+export const routerActivityRequestSchema = z.object({
+  id: z.string(),
+  endpoint: z.string(),
+  /** controller | liquidsoap | analyzer, or the caller's user-agent product name. */
+  client: z.string().catch('unknown'),
+  at: z.number(),
+  ms: z.number().nullable().catch(null),
+  state: z.enum(['pending', 'ok', 'error']).catch('error'),
+  error: z.string().optional(),
+  calls: z.array(routerActivityCallSchema).catch([]),
+});
+
+export type RouterActivityRequest = z.infer<typeof routerActivityRequestSchema>;
+
+export const routerActivitySchema = z.object({
+  /** Changes when the router restarts. */
+  session: z.string(),
+  now: z.number(),
+  since: z.number().catch(0),
+  capacity: z.number().catch(60),
+  totals: z.object({ requests: z.number(), failed: z.number() }).catch({ requests: 0, failed: 0 }),
+  requests: z.array(routerActivityRequestSchema).catch([]),
+});
+
+export type RouterActivity = z.infer<typeof routerActivitySchema>;
+
+/**
+ * Required fields a draft source still lacks, given its plugin's manifest.
+ * `keptSecrets` are secret keys with a stored value the draft left blank;
+ * env-locked keys are satisfied by the environment.
+ */
+export function missingMusicFields(
+  entry: MusicSourceEntry,
+  plugin: Pick<MusicPluginInfo, 'config' | 'envLocked'>,
+  keptSecrets: readonly string[] = [],
+): string[] {
+  return plugin.config
+    .filter((f) => f.required)
+    .filter((f) => {
+      if (plugin.envLocked.includes(f.key) || keptSecrets.includes(f.key)) return false;
+      const v = entry.config[f.key];
+      return v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+    })
+    .map((f) => f.key);
+}
+
+// --- what decides a station's track ids ------------------------------------------
+// Shared by the controller's save (a changed identity writes the switch marker
+// and starts the re-link walk) and the admin form's "this changes every track
+// id" warning, so the two cannot disagree.
+
+export interface MusicIdentitySource {
+  plugin: string;
+  config: Record<string, unknown>;
+  rawIds?: boolean;
+}
+
+/**
+ * Whether a source publishes its server's own ids. A Navidrome library moving
+ * behind the router keeps the ids the station already stores unless the
+ * operator chose otherwise; every other source is prefixed unless told. The
+ * save applies it and the identity reads it, so the admin form's draft (which
+ * never sets the flag) cannot warn of a re-link the save will not run.
+ */
+export function musicSourceRawIds(source: Pick<MusicIdentitySource, 'plugin' | 'rawIds'>): boolean | undefined {
+  return source.rawIds ?? (source.plugin === 'navidrome' ? true : undefined);
+}
+
+/** Keys a plugin's manifest marks as secret. */
+export function musicSecretKeys(plugin: Pick<MusicPluginInfo, 'config'> | undefined): string[] {
+  return (plugin?.config ?? []).filter((f) => f.type === 'secret').map((f) => f.key);
+}
+
+// The settings that decide a source's ids. A manifest marks them with
+// `affectsIds` (a server address or library section does; a display toggle
+// does not); one that marks no field either way is read as "every non-secret
+// field", which is what any plugin got before the mark existed. Without the
+// manifest every key counts, so an unknown plugin errs towards re-linking.
+function musicIdentityKeys(source: MusicIdentitySource, plugin: Pick<MusicPluginInfo, 'config'> | undefined): string[] {
+  if (!plugin) return Object.keys(source.config);
+  const secrets = musicSecretKeys(plugin);
+  if (!plugin.config.some((f) => f.affectsIds !== undefined)) return Object.keys(source.config).filter((k) => !secrets.includes(k));
+  return plugin.config.filter((f) => f.affectsIds === true && !secrets.includes(f.key)).map((f) => f.key);
+}
+
+/**
+ * What decides the station's track ids: the mode and, in router mode, which
+ * sources answer, how their ids are published, and the settings that say
+ * where they point. Secrets never count — a new password reaches the same
+ * library — and a blank value is the same as an absent one.
+ *
+ * Direct Navidrome serves the same ids as the router's Navidrome plugin on the
+ * same server keeping its ids, so when the stored Navidrome URL is known the
+ * two read as one identity and moving between them re-links nothing. Without
+ * it, direct mode is just 'navidrome'.
+ */
+export function musicSelectionIdentity(
+  sel: { mode: MusicMode; merge?: boolean; sources: readonly MusicIdentitySource[] },
+  plugins: readonly Pick<MusicPluginInfo, 'name' | 'config'>[] = [],
+  directNavidromeUrl?: string | null,
+): string {
+  const sources: readonly MusicIdentitySource[] | null =
+    sel.mode === 'router' ? sel.sources
+    : directNavidromeUrl ? [{ plugin: 'navidrome', rawIds: true, config: { url: directNavidromeUrl } }]
+    : null;
+  if (!sources) return 'navidrome';
+  return JSON.stringify(
+    sources.map((s) => {
+      const keys = musicIdentityKeys(s, plugins.find((p) => p.name === s.plugin))
+        .filter((k) => s.config[k] !== undefined && s.config[k] !== null && s.config[k] !== '')
+        .sort((a, b) => a.localeCompare(b));
+      const value = (k: string) => {
+        const v = s.config[k];
+        // http://nd:4533/ and http://nd:4533 are one server.
+        return k === 'url' && typeof v === 'string' ? v.trim().replace(/\/+$/, '') : v;
+      };
+      return { plugin: s.plugin, rawIds: musicSourceRawIds(s) === true, config: Object.fromEntries(keys.map((k) => [k, value(k)])) };
+    }),
+  );
+}
+
 // ─── from controller/src/schemas/onboarding.ts ───────────────────────────
 
 // Shared onboarding schemas — the two PROBE bodies and the rules the save
@@ -2306,6 +2630,9 @@ export interface LlmProviderEntry {
   // Present when the provider serves text embeddings. defaultModel is what an
   // empty model field resolves to; suggestions fill the admin model picker.
   embedding?: { defaultModel: string; suggestions?: readonly { id: string; dim: number }[] };
+  // The provider's key in models.dev's price catalogue, for the Stats cost
+  // estimate (stats.ts), where it differs from `id`.
+  modelsDevId?: string;
 }
 
 const OPENAI_EMBEDDING_MODELS = [
@@ -2399,6 +2726,7 @@ export const LLM_PROVIDER_CATALOG: readonly LlmProviderEntry[] = [
     id: 'gateway', label: 'AI Gateway', longLabel: 'Vercel AI Gateway (multi-vendor aggregator)', blurb: 'Vercel · multi-vendor',
     group: 'gateway', kind: 'cloud', envVar: 'AI_GATEWAY_API_KEY', keyPlaceholder: 'gateway API key',
     exampleModel: 'anthropic/claude-sonnet-4-5', cliLabel: 'Vercel AI Gateway — multi-vendor',
+    modelsDevId: 'vercel',
   },
 ];
 
@@ -2448,7 +2776,10 @@ export const OPENAI_COMPATIBLE_GATEWAYS: readonly OpenAICompatibleGateway[] = LL
 // alone, as before the field existed, on every provider but one. The
 // announced exception (#2357) is a native-Anthropic, manual-thinking Claude
 // model, whose Default is a fixed MANUAL_THINKING_DEFAULT_BUDGET rather than
-// the SDK's medium. A level is only ever read while reasoning is on, and only
+// the SDK's medium. A second announced upgrade change (#2450) is to reasoning
+// off, not Default: a Gemini id behind a hosted OpenAI-compatible proxy now
+// sends 'none' ('low' on the generations that cannot stop thinking) where it
+// sent nothing, unless the leg's Request parameters set the thinking. A level is only ever read while reasoning is on, and only
 // on a leg reasoningEffortOffered() accepts; anywhere else it is kept in
 // settings but sends nothing, so a saved level survives a provider switch and
 // back.
@@ -2482,6 +2813,12 @@ export const MANUAL_THINKING_DEFAULT_BUDGET = MANUAL_THINKING_BUDGETS.low;
 const CLAUDE_MODEL_RE = /(?:^|\/)claude-/i;
 export function claudeModelId(modelId: unknown): boolean {
   return CLAUDE_MODEL_RE.test(String(modelId || ''));
+}
+
+// A Gemini model id (never Gemma), served by Google or a proxy/gateway in front of it.
+const GEMINI_MODEL_RE = /(?:^|\/)gemini-/i;
+export function geminiModelId(modelId: unknown): boolean {
+  return GEMINI_MODEL_RE.test(String(modelId || ''));
 }
 
 // Gemma has no thinking mode; any reasoning field 400s it (#1044).
@@ -2545,7 +2882,7 @@ export interface ReasoningEffortLeg {
  * Not offered, where there is no portable level: Ollama (a level string 400s
  * boolean-only models), local OpenAI-compatible and locca (llama.cpp/vLLM read
  * chat_template_kwargs), a hosted OpenAI-compatible server that isn't a Claude
- * proxy (its own thinking fields go in Request parameters, #2355), Gemma, and
+ * or Gemini proxy (its own thinking fields go in Request parameters, #2355), Gemma, and
  * gpt-4-class OpenAI ids.
  */
 export function reasoningEffortOffered(leg: ReasoningEffortLeg | null | undefined, gatewayRule?: string): boolean {
@@ -2562,7 +2899,7 @@ export function reasoningEffortOffered(leg: ReasoningEffortLeg | null | undefine
     case 'gateway':
       return !gemmaModelId(model);
     case 'openai-compatible':
-      return leg?.compatibleMode === 'hosted' && claudeModelId(model);
+      return leg?.compatibleMode === 'hosted' && (claudeModelId(model) || geminiModelId(model));
     case 'ollama':
     case 'locca':
       return false;
@@ -6078,6 +6415,66 @@ export function skillFieldsFrom(kind: string, parsed: SkillFileParsed) {
   };
 }
 
+// ─── from controller/src/schemas/station-mode.ts ─────────────────────────
+
+// The station mode (subwave-pro#25): who drives the air. `auto` is the station
+// as it always was: the AI picks, links and talks on its schedule. `manual`
+// means the AI does nothing on air by itself; the operator picks every track
+// and triggers every word, and manual presses stay exempt from every automatic
+// gate. `assist` is accepted and stored, but runs as `manual` until Assist
+// exists (subwave-pro#103), and every read says so through `runsAs`.
+//
+// The decision itself (broadcast/station-mode.ts) and why the mode is its own
+// state file rather than a settings field are in docs/internals/broadcast.md.
+//
+// Zod only: this file is mirrored into the admin bundle.
+
+export const STATION_MODES = ['auto', 'assist', 'manual'] as const;
+export type StationMode = (typeof STATION_MODES)[number];
+
+/** What the station does on air while in a mode: Assist answers as Manual. */
+export const STATION_MODE_RUNS_AS = ['auto', 'manual'] as const;
+
+/** Why the mode last changed. Only `operator` is written today; `auto-return`
+ *  (S19) and `schedule` (S12) are reserved so a console can name them. */
+export const STATION_MODE_REASONS = ['operator', 'auto-return', 'schedule'] as const;
+export type StationModeReason = (typeof STATION_MODE_REASONS)[number];
+
+/** The surface an operator change came from: the web admin (it sends
+ *  X-Subwave-Console) or any other API client. */
+export const STATION_MODE_VIA = ['web-admin', 'api'] as const;
+export type StationModeVia = (typeof STATION_MODE_VIA)[number];
+
+/** POST /dj/mode. */
+export const stationModeBodySchema = z.object({
+  mode: z.enum(STATION_MODES, { error: 'must be auto, assist or manual' }),
+});
+export type StationModeBody = z.infer<typeof stationModeBodySchema>;
+
+/** The mode as GET/POST /dj/mode report it, to an operator. `changedAt`,
+ *  `reason` and `via` are absent on a station whose mode was never set, which
+ *  runs in Auto as it always did. */
+export const stationModeViewSchema = z.object({
+  mode: z.enum(STATION_MODES),
+  runsAs: z.enum(STATION_MODE_RUNS_AS),
+  /** False until the station has Assist; `assist` runs as Manual meanwhile. */
+  assistAvailable: z.boolean(),
+  changedAt: z.string().optional(),
+  reason: z.enum(STATION_MODE_REASONS).optional(),
+  via: z.enum(STATION_MODE_VIA).optional(),
+});
+export type StationModeView = z.infer<typeof stationModeViewSchema>;
+
+/** The mode as the public GET /state reports it: what the station is doing,
+ *  without the change record. When, why and from which surface it last changed
+ *  is operator activity, and stays on the admin read. */
+export const stationModePublicSchema = stationModeViewSchema.pick({
+  mode: true,
+  runsAs: true,
+  assistAvailable: true,
+});
+export type StationModePublic = z.infer<typeof stationModePublicSchema>;
+
 // ─── from controller/src/schemas/station.ts ──────────────────────────────
 
 // Shared station-profile schema — the single source of truth for the multi-
@@ -6320,6 +6717,11 @@ export function quotedSteer(text: string | null | undefined): string {
 //
 // Codes are STORED, so they are append-only: renaming one orphans every row
 // already written under it. Retire a code by leaving it here unused.
+//
+// Also the admin seam read's shape (GET /dj/seam), below the labels: it lives
+// here because a mirrored schema module may import nothing but zod, and its drop
+// reasons are this file's.
+
 export const MIX_DROP_REASONS = [
   'dj-mode-off',     // the on-air persona left DJ mode between pick and drain
   'switched-off',    // the operator switched this effect off (transitions.effects)
@@ -6351,6 +6753,150 @@ export const MIX_DROP_REASON_LABELS: Record<MixDropReason, string> = {
   'pause-talk': 'Pause-and-talk break',
   'jingle-seam': 'Jingle in between',
 };
+
+// ---------------------------------------------------------------------------
+// The admin seam read (GET /dj/seam): what the controller ARMED for each seam,
+// read from the queue's memory, for a console that draws the station mixing
+// each join. Admin only, never part of a public allowlist.
+//
+// It is the controller's view, never a mixer measurement: a mixer older than
+// the controller can still differ. `seamIn.source` says which record a label
+// is: `armed` for a seam still to come (queue/pure.ts nextTransitionLabel),
+// `recorded` for the seam into the track on air (seamRecordAtPlay, the same
+// value written to plays.transition_* when it started). Labels and drop
+// reasons are the controller's own; a client never works out precedence.
+//
+// Times are epoch ms on the station clock (live edge: listeners hear them
+// stream.bufferSeconds later). Lengths are seconds. A value the controller has
+// not measured or stamped is ABSENT, never zero.
+
+// Restated from schemas/settings.ts TRANSITION_EFFECTS (a mirrored module
+// imports nothing but zod). Pinned equal by seam-read.test.ts.
+export const SEAM_EFFECTS = ['sweep', 'washout', 'blend', 'dissolve', 'chop', 'loop'] as const;
+
+const seamEffectSchema = z.enum(SEAM_EFFECTS);
+
+export const seamDropSchema = z.object({
+  effect: seamEffectSchema,
+  reason: z.enum(MIX_DROP_REASONS),
+  /** MIX_DROP_REASON_LABELS[reason]. */
+  label: z.string(),
+  /** The length-cap washout the controller armed itself (washoutAuto). */
+  auto: z.literal(true).optional(),
+});
+
+export const seamInSchema = z.object({
+  /** "Washout + Sweep", "Stem blend", "After jingle"…; null when the
+   *  controller has no label (an unsent pick, or no song before it). */
+  label: z.string().nullable(),
+  source: z.enum(['armed', 'recorded']),
+});
+
+export const seamItemSchema = z.object({
+  id: z.string().nullable(),
+  title: z.string().nullable(),
+  artist: z.string().nullable(),
+  bpm: z.number().optional(),
+  musicalKey: z.string().optional(),
+  gainDb: z.number().optional(),
+  /** The playable span, after both cues: the queue's own duration ladder. */
+  durationSec: z.number().optional(),
+  /** Handed over to the mixer. Never "playable": resolution is the probe's. */
+  sent: z.boolean(),
+  /** The six gestures as armed on this track: entry gestures (sweep, blend,
+   *  dissolve, chop) for the seam into it, exit gestures (washout, loop) for
+   *  the seam out of it. Null until sent: before its drain a flag is the
+   *  picker's proposal, which vetoes may strip and drain policy may add to. */
+  armed: z.record(seamEffectSchema, z.boolean()).nullable(),
+  washoutAuto: z.literal(true).optional(),
+  /** The washout's delay tap (mix.washoutDelayFor). */
+  washoutDelaySec: z.number().optional(),
+  /** The chop gate's period (mix.chopPeriodFor). */
+  chopPeriodSec: z.number().optional(),
+  /** One bar of this track's tempo, for its exit loop (mix.loopBarFor). */
+  loopBarSec: z.number().optional(),
+  /** This track's own exit cross; absent means the mixer's crossfade. */
+  crossSec: z.number().optional(),
+  /** Cued out at a show change: its exit is a plain fade, every gesture down. */
+  showFade: z.literal(true).optional(),
+  /** The seam INTO this track is a pre-rendered stem blend. */
+  stemSeam: z.literal(true).optional(),
+  /** A rendered stem clip airs right after this track. */
+  stemBlend: z.literal(true).optional(),
+  /** The DJ's ask on this pick before any strip (plays.transition_ask). */
+  transitionAsk: z.union([seamEffectSchema, z.literal('normal')]).optional(),
+  /** Who asked. Only the AI DJ's picks carry an ask today. */
+  askedBy: z.literal('dj').optional(),
+  mixDrops: z.array(seamDropSchema),
+  /** A bed was pushed ahead of this track; its link airs over the bed. */
+  bedded: z.literal(true).optional(),
+  bedEntrySec: z.number().optional(),
+  bedDelaySec: z.number().optional(),
+  pauseDelaySec: z.number().optional(),
+  cueInSec: z.number().optional(),
+  cueOutSec: z.number().optional(),
+  /** The seam into this track. */
+  seamIn: seamInSchema,
+});
+
+export const seamMarkersSchema = z.object({
+  /** jingle-playing.json. `placement: 'over'` is an ID over the music, not a
+   *  jingle between two songs. */
+  jingle: z.object({
+    startedAt: z.number(),
+    filename: z.string().optional(),
+    durationSec: z.number().optional(),
+    /** How long it waited behind a jingle fed just before it. */
+    queuedSec: z.number().optional(),
+    placement: z.enum(['between', 'over']),
+  }).optional(),
+  /** bed-playing.json. */
+  bed: z.object({ startedAt: z.number(), filename: z.string().optional() }).optional(),
+  /** voice-playing.json: the latest spoken clip. */
+  voice: z.object({
+    startedAt: z.number(),
+    voiceId: z.string(),
+    channel: z.enum(['say', 'intro']).optional(),
+    filename: z.string().optional(),
+  }).optional(),
+  /** pause-talk-playing.json: the silence a pause-and-talk break airs as. */
+  pauseTalk: z.object({
+    startedAt: z.number(),
+    pauseId: z.string().optional(),
+    filename: z.string().optional(),
+  }).optional(),
+});
+
+export const seamReadSchema = z.object({
+  /** When the controller answered. */
+  asOf: z.number(),
+  /** What `upcoming[].airsAt` (and /state's) means: 'fade-start' is the
+   *  instant the item's fade in begins, the same instant later stamped as its
+   *  startedAt, with each seam's overlap already taken off. Absent on a
+   *  station from before that, whose airsAt is the previous item's end. */
+  airsAtIs: z.literal('fade-start').optional(),
+  /** The saved station crossfade, for a seam with no crossSec of its own. The
+   *  mixer reads it at startup, so a change since needs /restart-mixer. */
+  crossfadeSec: z.number().optional(),
+  /** Gestures the operator switched off (transitions.effects). */
+  switchedOff: z.array(seamEffectSchema),
+  current: seamItemSchema.extend({
+    /** Air start, shifted past idle pauses as /state's is. */
+    startedAt: z.number().optional(),
+  }).nullable(),
+  upcoming: z.array(seamItemSchema.extend({
+    /** The forecast fade-start (see airsAtIs), the same clock as /state's. */
+    airsAt: z.number().optional(),
+  })),
+  /** The latest start stamp of each marker, on the mixer's clock. A marker
+   *  file is never deleted, so a stamp can be old: compare it with asOf. */
+  markers: seamMarkersSchema,
+});
+
+export type SeamDrop = z.infer<typeof seamDropSchema>;
+export type SeamItem = z.infer<typeof seamItemSchema>;
+export type SeamMarkers = z.infer<typeof seamMarkersSchema>;
+export type SeamRead = z.infer<typeof seamReadSchema>;
 
 // ─── from controller/src/schemas/webhook.ts ──────────────────────────────
 

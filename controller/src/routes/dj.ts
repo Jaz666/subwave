@@ -27,6 +27,8 @@ import {
   skillCreateBodySchema,
 } from '../schemas/skill-server.js';
 import { validateBody } from '../middleware/validate.js';
+import { setStationMode, stationModeView, switchHeldMessage } from '../broadcast/station-mode.js';
+import { stationModeBodySchema, type StationModeBody } from '../schemas/station-mode.js';
 import { firstMessage } from '../util/zod-error.js';
 import { writeSkillFile, msToCooldownStr, resetBuiltinSkill } from '../skills/scaffold.js';
 import {
@@ -42,6 +44,7 @@ import {
 import { isSafeZipEntry, readZipEntryCapped } from '../util/zip-entry.js';
 import { coerceConfigValues, readConfigValues, type SkillConfigField } from '../skills/config-fields.js';
 import { mapPool } from '../util/async-pool.js';
+import { recentAlbumsQuery, recentAlbumsPage } from '../music/recent-albums.js';
 import { readFile, rm, stat, mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { STATE_DIR } from '../config.js';
@@ -740,6 +743,11 @@ router.post('/dj/say', requireAdmin, async (req, res) => {
     if (outcome.reason === 'stand-in') {
       return res.status(502).json({ error: 'the DJ wrote a stand-in, not a line, so nothing aired' });
     }
+    // The instruction's own names are the line's (the writer was handed them),
+    // so this is a word from another writing system the model slipped in.
+    if (outcome.reason === 'script-leak') {
+      return res.status(502).json({ error: 'the DJ\'s line slipped into another writing system, so nothing aired' });
+    }
     if (sfxName) void queue.playSfx(sfxName, { underVoice: true });
     res.json({ ok: true, mode, kind, spoken, sfx: sfxName || null });
   } catch (err) {
@@ -818,10 +826,53 @@ router.post('/dj/refresh-playlist', requireAdmin, async (req, res) => {
 });
 
 // Toggle between-track DJ links (mirrors POST /auto-pick).
+// Like /auto-pick, a switch within Auto: outside it, reported off and a write
+// refused with the stored switch untouched (routes/settings/station.ts).
 router.post('/dj/auto-link', requireAdmin, (req, res) => {
-  if (typeof req.body?.on === 'boolean') queue.autoLink = req.body.on;
+  const mode = stationModeView();
+  if (typeof req.body?.on === 'boolean') {
+    if (mode.runsAs !== 'auto') {
+      return res.status(409).json({ error: switchHeldMessage('auto-link', mode), autoLink: false, mode });
+    }
+    queue.autoLink = req.body.on;
+  }
   queue.log('scheduler', `auto-link ${queue.autoLink ? 'enabled' : 'disabled'}`);
-  res.json({ autoLink: queue.autoLink });
+  res.json({ autoLink: queue.effectiveAutoLink(), mode });
+});
+
+// The station mode (subwave-pro#25, broadcast/station-mode.ts). Its own on-air
+// route, not a settings field: a token with the `air` scope will be allowed to
+// switch it (S6), never the admin settings write. Setting the mode it already
+// has changes and stamps nothing. The surface is the web admin when the
+// request carries X-Subwave-Console (lib/adminAuth.ts sends it), else the API.
+router.get('/dj/mode', requireAdmin, (_req, res) => {
+  res.json(stationModeView());
+});
+
+router.post('/dj/mode', requireAdmin, validateBody(stationModeBodySchema), async (req, res) => {
+  const { mode } = req.body as StationModeBody;
+  try {
+    const via = req.get('X-Subwave-Console') ? 'web-admin' : 'api';
+    const { changed, view } = await setStationMode(mode, { reason: 'operator', via });
+    res.json({ ...view, changed });
+  } catch (err) {
+    queue.log('error', `/dj/mode failed: ${(err as Error).message}`);
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// The admin seam read (getsubwave/desktop#20): what the controller armed for
+// each seam, the markers' start stamps, and the labels and drop reasons in the
+// controller's own words (shape: schemas/transitions.ts seamReadSchema). Its
+// own route rather than admin-only fields on GET /state, which is a public
+// allowlist: none of this may join it. Answered from memory, so a console may
+// read it once a second near a seam.
+router.get('/dj/seam', requireAdmin, (_req, res) => {
+  try {
+    res.json(queue.seamRead());
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
 });
 
 // Force-end the current track. Admin-only: there is no listener-facing skip.
@@ -962,8 +1013,28 @@ router.get('/dj/playlists', requireAdmin, async (_req, res) => {
 });
 
 // Recently added tracks. Navidrome sorts only albums by recency, so expand the
-// newest albums into songs and flatten.
+// newest albums into songs and flatten. With `albums=N&offset=M` it answers a
+// page of whole albums with a header per album (music/recent-albums.ts, the
+// admin Tracks list); without, the first `limit` songs, as before.
 router.get('/dj/recent', requireAdmin, async (req, res) => {
+  const paged = recentAlbumsQuery(req.query as Record<string, unknown>);
+  if (paged) {
+    try {
+      await library.load();
+      const page = await recentAlbumsPage(paged, {
+        listAlbums: (size, offset) => subsonic.getRecentlyAddedAlbums({ size, offset }),
+        albumSongs: id => subsonic.getAlbum(id),
+        // The same bounded fan-out as below (#786).
+        mapAlbums: (albums, fn) => mapPool(albums, 5, fn),
+        toRow: toAdminRow,
+      });
+      res.json({ results: page.rows, albums: page.albums, nextOffset: page.nextOffset });
+    } catch (err) {
+      queue.log('error', `/dj/recent failed: ${err.message}`);
+      res.status(500).json({ error: err.message });
+    }
+    return;
+  }
   const limit = Math.min(Math.max(parseInt(String(req.query?.limit || ''), 10) || 20, 1), 50);
   try {
     await library.load();
