@@ -182,6 +182,7 @@ The pieces are Broadcast (Icecast + Liquidsoap), Controller (Express, ESM, TypeS
 - The station keeps making sound: the token cap, a muted voice and an LLM outage never stop the music.
 - Manual operator triggers are exempt from every automatic gate (frequency, budget, voice switch, clock switch).
 - **The station mode is the outer gate on the AI acting by itself** (`broadcast/station-mode.ts` `aiOnAir()`, decided on only by `queue.pickGateClosed()` and `voice-policy.autoVoiceAllowed()`). Manual, and Assist until it exists, closes both whatever auto-pick, auto-link and the voice switch hold, withdraws a pick still being chosen as it lands (`queue.stationHoldsPicks()`), and refuses a write to either switch; absent state is Auto. It is its own state file, switched by `POST /dj/mode`, never a settings field, and its change record stays off the public `GET /state` (`broadcast.md`).
+- **Auto-return is one clock, in `broadcast/auto-return-policy.ts`**: it runs only while the mode runs as Manual and no DJ track is queued or on air (so it starts when the DJ's last track ends), any operator on-air write resets it (`middleware/operator-on-air.ts`, never a read), and when due it switches through `setStationMode` with `reason: 'auto-return'`, asking again in that write's turn. Its minutes may change, never to off, and the clock rides only the admin `/dj/mode`, never the public `/state`, where its deadline would date the last press (`broadcast.md`).
 - An operator block (`POST /dj/queue-block`) reuses `queue.push()` and its existing opt-outs, with no new bypass; the never-play list still applies.
 - `requestedBy` says which exemptions a track gets, not who is waiting. Count waiting listeners as `queue.pendingListenerRequests()` plus the requests still resolving in `routes/request.ts`, which hold no queue slot yet.
 - Gate before generation, never at `speak()`.
@@ -191,4 +192,5 @@ The pieces are Broadcast (Icecast + Liquidsoap), Controller (Express, ESM, TypeS
 - A multi-station switch is a pointer write + mixer restart + controller `process.exit`; never hot-swap state paths in-process.
 - A scheduled job deletes only files it wrote itself, matched on an anchored name (`backup/pure.ts`).
 - Operator curation outranks listener signal: an operator heart skips the `topLiked` cutoff and survives the trim.
+- **An operator's on-air press writes one booth line** (`broadcast/operator-lines.ts`): `role: 'event'`, `kind: 'operator'`, stamped verbatim so no prompt reads it, in public words with no person, token or skill name (`broadcast.md`).
 - Listeners never get a skip. `POST /dj/skip` is admin-only, and listener remote controls omit it.
