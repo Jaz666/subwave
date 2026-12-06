@@ -4,6 +4,8 @@ import { prepareEpisodeContext } from './show-preparation.js';
 import { readFile, unlink } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import * as queueEdit from './queue-edit-policy.js';
+import type { QueueEditRefusal, QueueMoveStep, QueueClearKeptReason } from '../schemas/queue-edit.js';
 import { basename } from 'node:path';
 import { config } from '../config.js';
 import { writeFileAtomic } from '../util/atomic-file.js';
@@ -50,7 +52,7 @@ import * as session from './session.js';
 import type { HostSpeechStamp, TurnMeta } from './session.js';
 import { promptRecapEntries, VERBATIM_META } from './prompt-memory.js';
 import { claimOperatorPress, recordSpokenPress } from './operator-lines.js';
-import { getFullContext, getClockContext, energyForDaypart } from '../context.js';
+import { getFullContext, getClockContext, energyForDaypart, previewedShowHandover } from '../context.js';
 import * as settings from '../settings.js';
 import { showKeyAt } from './show-boundary.js';
 import { programmeShowKey } from './resume-show.js';
@@ -65,6 +67,7 @@ import { speakClockAllowed, stationIdDaypartDrifted, stationIdDaypartStamp } fro
 import { standInToken } from './stand-in-policy.js';
 import { foldLabels, scriptLeakVerdict } from '../util/script-leak-policy.js';
 import { writerSources } from '../util/script-leak-sources.js';
+import { judgeHostNames, setHostNameScene, type PromptHandover } from './host-name-guard.js';
 import {
   currentTalkAir,
   inTalkAirScope,
@@ -198,6 +201,9 @@ import { picksAllowed } from './dj-budget.js';
 import { aiOnAir, onStationModeChange, setAutoReturnSource, setStationMode, stationModePublic } from './station-mode.js';
 import type { StationModeAutoReturn, StationModeView } from '../schemas/station-mode.js';
 import * as autoReturn from './auto-return-policy.js';
+
+// A queue row's id (S2): short, opaque, unique enough within one queue.
+const newQid = () => randomBytes(6).toString('hex');
 
 const NOW_PLAYING_POLL_MS = 1500;
 // Two watcher ticks, so a song's opening always gets at least one offer.
@@ -353,8 +359,10 @@ export interface ExchangeOutcome {
 
 /** Why model-written speech was dropped before TTS: 'stand-in' = the line was a
  *  stand-in (stand-in-policy); 'script-leak' = it carried a word from a
- *  writing system its speaker's languages do not use (script-leak-policy). */
-export type SpeechDrop = 'stand-in' | 'script-leak';
+ *  writing system its speaker's languages do not use (script-leak-policy);
+ *  'wrong-host' = it named a station presenter who is not on the air
+ *  (host-name-policy). */
+export type SpeechDrop = 'stand-in' | 'script-leak' | 'wrong-host';
 
 export interface AnnounceOutcome {
   accepted: boolean;
@@ -456,7 +464,14 @@ const startNowKeeps = (i: QueueItem) => i.sent || !startNowDrops(i);
 // requester it greets, the track it back-announces and whatever its writer was
 // handed for it (speakable's `names`).
 function introNames(script: unknown, track: any, requestedBy: unknown, linkPrev: any): unknown[] {
-  return [track?.title, track?.artist, track?.album, track?.albumArtist, requestedBy, linkPrev?.title, linkPrev?.artist, ...writerSources(script)];
+  return [...introCredits(track, requestedBy, linkPrev), ...writerSources(script)];
+}
+
+// The credits alone (speakable's `credits`): what the off-air-presenter rule
+// may take a persona-like word for. Never the writer's prompt, which can carry
+// the previous host in its recap or the next one in its handover.
+function introCredits(track: any, requestedBy: unknown, linkPrev: any): unknown[] {
+  return [track?.title, track?.artist, track?.album, track?.albumArtist, requestedBy, linkPrev?.title, linkPrev?.artist];
 }
 
 interface SpeakableOpts {
@@ -464,6 +479,13 @@ interface SpeakableOpts {
   persona?: Persona | null;
   names?: readonly unknown[];
   scriptChecked?: boolean;
+  /** Names the off-air-presenter rule takes a persona-like word for (a track's
+   *  credits): never `names`, which carries what the writer was handed. */
+  credits?: readonly unknown[];
+  /** The other voices of the exchange the line belongs to (on the air for it). */
+  cast?: readonly (Persona | null | undefined)[];
+  /** The next-show nod the line's prompt carried (host-name-guard.ts); undefined reads the live one. */
+  handover?: PromptHandover;
 }
 
 class Queue {
@@ -577,7 +599,9 @@ class Queue {
     const spoken = this.speakable(written, item.introKind || 'dj-speak', {
       persona: speaker,
       names: introNames(item.introScript, item.track, item.requestedBy, item.linkPrev),
+      credits: introCredits(item.track, item.requestedBy, item.linkPrev),
       scriptChecked: item.introScriptChecked === true,
+      handover: this.promptHandoverAt(item.selectionShowAt),
     });
     if (!spoken) {
       item.introScript = null;
@@ -1055,8 +1079,9 @@ class Queue {
   // the on-air track's remaining play and goes badly wrong when the pick misses
   // that seam and auto.m3u fills the slot.
   //
-  // `onIntroDropped` fires when the intro is dropped before TTS (a stand-in, or
-  // a word from another writing system: the reason says which) and the track
+  // `onIntroDropped` fires when the intro is dropped before TTS (a stand-in, a
+  // word from another writing system, or a presenter who is not on the air:
+  // the reason says which) and the track
   // will play without it. The gate lives here, so this is how a caller that records
   // its own copy of the line learns it was never said.
   async push({ track, requestedBy = null, operator = false, block = null, steer = null, introByOperator = false, intent = null, introScript = null, introLabelChecked = false, introKind = 'dj-speak', introPersona = null, introHostSpeech = null, aiPicked = false, allowDuplicate = false, linkPrev = null, linkClockAt = null, selectionShowAt = null, onIntroDropped }: {
@@ -1132,7 +1157,7 @@ class Queue {
       const written = introLabelChecked
         ? introScript
         : stripSpeakerLabel(introScript, speaker?.name ? [speaker.name] : []);
-      const { text: spoken, dropped } = this.speakableLine(written, introKind, { persona: speaker, names: introNames(introScript, track, requestedBy, linkPrev) });
+      const { text: spoken, dropped } = this.speakableLine(written, introKind, { persona: speaker, names: introNames(introScript, track, requestedBy, linkPrev), credits: introCredits(track, requestedBy, linkPrev), handover: this.promptHandoverAt(selectionAt) });
       if (!spoken) {
         if (dropped) onIntroDropped?.(dropped);
         introScript = null;
@@ -1143,6 +1168,7 @@ class Queue {
       }
     }
     const item = {
+      qid: newQid(),
       track, requestedBy, operator, intent, introScript, introLabelChecked: true, ...(introScript ? { introScriptChecked: true } : {}), introKind, introPersona, introHostSpeech,
       // Links are editorially scoped to the session that wrote them. Preserve
       // the key alongside the persona: persona alone cannot distinguish two
@@ -2686,21 +2712,34 @@ class Queue {
   // already had their one retry (llm djText `speaker`); what reaches here
   // still leaking goes.
   //
-  // `scriptChecked` skips that second judgement for a line this gate already
-  // passed (a queued intro push() judged with its writer's names, which a later
-  // render no longer has); the stand-in test still runs.
+  // `scriptChecked` skips that second judgement, and the off-air-presenter one
+  // below, for a line this gate already passed (a queued intro push() judged
+  // with its writer's names, which a later render no longer has); the stand-in
+  // test still runs.
+  //
+  // A line naming another station presenter who is not on the air
+  // (util/host-name-policy.ts via withoutWrongHost) is dropped the same way,
+  // under its own reason: an ident once aired "with" the previous show's host
+  // in the new host's voice. `cast` is the other voices of the exchange the
+  // line belongs to, who are on the air for it; `handover` is the next-show
+  // nod the line's prompt carried (host-name-guard.ts). It takes a word for a
+  // supplied name only from `credits` (and the scene's tracks), never from
+  // `names`: what a writer or a skill was handed can carry the previous host
+  // in a recap, which is how the wrong ident got written in the first place.
   speakable(text: string, kind: string, opts: SpeakableOpts = {}): string {
     return this.speakableLine(text, kind, opts).text;
   }
 
   // speakable(), with why a non-empty line was dropped (null when it was not).
-  speakableLine(text: string, kind: string, { verbatim = false, persona = null, names = [], scriptChecked = false }: SpeakableOpts = {}): { text: string; dropped: SpeechDrop | null } {
+  speakableLine(text: string, kind: string, { verbatim = false, persona = null, names = [], scriptChecked = false, credits = [], cast = [], handover = undefined }: SpeakableOpts = {}): { text: string; dropped: SpeechDrop | null } {
     const token = verbatim ? null : standInToken(text);
     if (!token) {
       const shown = normalizeForDisplay(text);
       if (verbatim || scriptChecked) return { text: shown, dropped: null };
       const kept = this.withoutScriptLeak(shown, kind, { persona, names });
-      return { text: kept, dropped: !kept && shown.trim() ? 'script-leak' : null };
+      if (!kept) return { text: kept, dropped: shown.trim() ? 'script-leak' : null };
+      const onAir = this.withoutWrongHost(kept, kind, { persona, names: credits, cast, handover });
+      return { text: onAir, dropped: onAir ? null : 'wrong-host' };
     }
     this.log('scheduler', `${kind}: dropped a stand-in line ("${token}") instead of airing it`);
     logEvent('speech.standInDropped', { kind, token });
@@ -2714,13 +2753,68 @@ class Queue {
   spokenNames(extra: readonly unknown[] = []): unknown[] {
     const s: any = settings.get();
     const out: unknown[] = [...extra, s?.station, s?.weather?.locationName, s?.weather?.onAirLocation];
-    const track = (t: any) => (t ? [t.title, t.artist, t.album, t.albumArtist] : []);
     for (const p of Array.isArray(s?.personas) ? s.personas : []) out.push(p?.name);
     for (const sh of Array.isArray(s?.shows) ? s.shows : []) out.push(sh?.name, sh?.topic);
+    out.push(...this.trackNames());
+    return out;
+  }
+
+  // The tracks the writers are handed, with their requesters and back-announce
+  // targets: on air, queued, recently played.
+  trackNames(): unknown[] {
+    const out: unknown[] = [];
+    const track = (t: any) => (t ? [t.title, t.artist, t.album, t.albumArtist] : []);
     out.push(...track(this.current?.track), this.current?.requestedBy);
     for (const i of this.upcoming) out.push(...track(i.track), i.requestedBy, i.linkPrev?.title, i.linkPrev?.artist);
     for (const h of this.history.slice(0, 12)) out.push(...track(h.track));
     return out;
+  }
+
+  // The scene the off-air-presenter rule judges a line in (host-name-guard.ts,
+  // registered below for the writer too). On the air: the roster's host and
+  // guests, and the session's host (ahead of the grid after a look-ahead roll).
+  // The next show's presenter is on the air when the line's prompt offered them
+  // (host-name-guard.ts); `handover` is the live nod, for a caller that knows
+  // no other. A line may carry the station, the weather place and the tracks
+  // with their requesters; persona and show names are not offered here, since
+  // they are what is judged.
+  hostNameScene() {
+    const s: any = settings.get();
+    const personas = (Array.isArray(s?.personas) ? s.personas : []) as { id?: unknown; name?: unknown }[];
+    const onAir: unknown[] = [];
+    try {
+      const roster: any = settings.getOnAirRoster();
+      onAir.push(roster?.host?.id, ...(roster?.guests ?? []).map((g: any) => g?.id));
+    } catch { /* the speaker and cast still count */ }
+    onAir.push(session.getSession()?.persona?.id);
+    let handover: PromptHandover = null;
+    try { handover = previewedShowHandover(); } catch { /* no nod to allow */ }
+    return { personas, onAir, handover, names: [s?.station, s?.weather?.locationName, s?.weather?.onAirLocation, ...this.trackNames()] };
+  }
+
+  // The nod the prompt of a queued line carried: a pick's link was written
+  // from the context of its `selectionShowAt` (getFullContext(showAt)), so the
+  // same function answers for the same moment. Unknown moment → undefined,
+  // the live nod.
+  promptHandoverAt(at: Date | number | null | undefined): PromptHandover | undefined {
+    const ms = at instanceof Date ? at.getTime() : at;
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) return undefined;
+    try { return previewedShowHandover(new Date(ms)); } catch { return undefined; }
+  }
+
+  // `text` as it may air: '' when it names another station presenter who is
+  // not on the air (util/host-name-policy.ts; logged once with the words that
+  // named them, never the line), else `text`. The writer has had its one
+  // retry. Callers pass verbatim (operator) text around this.
+  withoutWrongHost(text: string, kind: string, { persona = null, names = [], cast = [], handover = undefined }: { persona?: Persona | null; names?: readonly unknown[]; cast?: readonly (Persona | null | undefined)[]; handover?: PromptHandover } = {}): string {
+    if (!text) return text;
+    const speaker = persona ?? settings.getEffectivePersona();
+    const verdict = judgeHostNames(text, { speaker, kind, names, cast, handover });
+    if (verdict.action === 'keep') return text;
+    const said = verdict.named.map(n => n.said);
+    this.log('scheduler', `${kind}: dropped a line by ${speaker?.name || 'the DJ'} naming another presenter who is not on air (${said.map(w => `"${w}"`).join(', ')}) instead of airing it`);
+    logEvent('speech.wrongHostDropped', { kind, personaId: speaker?.id ?? null, named: verdict.named.map(n => n.personaId), said });
+    return '';
   }
 
   // `text` as it may air: '' when it carries a foreign-script word (logged
@@ -2777,8 +2871,8 @@ class Queue {
   async announce(
     text,
     kind = 'announcement',
-    { persona = null, meta = {}, pauseTalkEligible = false, sfx: selectedSfx = null, hostSpeech = null, noClockClaim = false, names = [] }:
-      { persona?: Persona | null; meta?: TurnMeta; pauseTalkEligible?: boolean; sfx?: string | null; hostSpeech?: HostSpeechStamp | null; noClockClaim?: boolean; names?: readonly unknown[] } = {},
+    { persona = null, meta = {}, pauseTalkEligible = false, sfx: selectedSfx = null, hostSpeech = null, noClockClaim = false, names = [], credits = [] }:
+      { persona?: Persona | null; meta?: TurnMeta; pauseTalkEligible?: boolean; sfx?: string | null; hostSpeech?: HostSpeechStamp | null; noClockClaim?: boolean; names?: readonly unknown[]; credits?: readonly unknown[] } = {},
   ): Promise<AnnounceOutcome> {
     // Single-voice paths leak the label too — a styled POST /dj/say came back as
     // "Iris : Bonsoir…" with one persona and one voice (#1707).
@@ -2792,7 +2886,7 @@ class Queue {
     const speaker = persona ?? settings.getEffectivePersona();
     const written = speaker?.name ? stripSpeakerLabel(text || '', [speaker.name]) : (text || '');
     const verbatim = meta?.verbatim === true;
-    const { text: safeText, dropped } = this.speakableLine(written, kind, { verbatim, persona: speaker, names: [...names, ...writerSources(text)] });
+    const { text: safeText, dropped } = this.speakableLine(written, kind, { verbatim, persona: speaker, names: [...names, ...writerSources(text)], credits });
     if (!safeText) {
       return {
         accepted: false, deferred: false, completed: Promise.resolve(false),
@@ -3030,7 +3124,7 @@ class Queue {
       // Each clip owns its speaker's gain, attribution and live-edge marker.
       // Conversational batching must preserve those before it can air here.
       for (const l of lines) {
-        const text = this.speakable(stripSpeakerLabel(l.text || '', knownNames), kind, { persona: l.persona });
+        const text = this.speakable(stripSpeakerLabel(l.text || '', knownNames), kind, { persona: l.persona, cast: lines.map(c => c.persona) });
         if (!text) continue;
         const wavPath = await this._speak(text, { kind, persona: l.persona });
         rendered.push({ ...l, text, wavPath });
@@ -4778,8 +4872,11 @@ class Queue {
 
       const verdict = probeVerdict({
         // Aired (onTrackStarted spliced it), cancelled, or already reconciled
-        // away — all mean this item is no longer ours to verify.
-        stillQueuedLocally: !!item.sent && this.upcoming.includes(item),
+        // away — all mean this item is no longer ours to verify. So does a
+        // row a queue edit took back and sent again (S2): that send carries a
+        // new probe id with its own probe, and this one would judge the
+        // withdrawn request as a failed push.
+        stillQueuedLocally: !!item.sent && this.upcoming.includes(item) && item.resolveProbeId === probeId,
         outcome,
       });
       if (verdict === 'pending') continue;
@@ -5017,7 +5114,7 @@ class Queue {
     await this.discardUnpublishedBlend(item);
 
     if (item.sent) {
-      const { rid, bedRid } = await liquidsoapControl.resolveDjQueueRidWithBed(trackId);
+      const { rid, bedRid } = await liquidsoapControl.resolveDjQueueRidWithBed(trackId, this.laterSentCopies(item));
       if (!rid || !(await liquidsoapControl.removeFromDjQueue(rid))) {
         return { ok: false, reason: 'already-playing' };
       }
@@ -5192,6 +5289,268 @@ class Queue {
       + (kept ? `, ${kept} already committed to the mixer and will play out` : ''),
       { blockId, removed, kept });
     return { removed, kept, label };
+  }
+
+  // ── Queue editing (S2, subwave-pro#26; rules in queue-edit-policy.ts) ──
+
+  // A row's id. Stamped by push(); a row recovered from a queue.json written
+  // before ids existed gets one here, on first read, and keeps it.
+  qidOf(item: QueueItem): string {
+    if (!item.qid) item.qid = newQid();
+    return item.qid;
+  }
+
+  // The revision of the upcoming order: what every queue read carries and
+  // every edit names (`expectRev`).
+  queueRevision(): string {
+    return queueEdit.queueRevision(this.upcoming.map(i => this.qidOf(i)));
+  }
+
+  // An edit holds the drain's own mutex while it works, so the drain is never
+  // part-way through handing a row to the mixer (a bed already queued ahead of
+  // it, its TTS rendering) while rows move or leave. It waits for a drain in
+  // flight, up to `waitMs`, and a forced drain asked for meanwhile still runs.
+  // Releasing it runs the drain, which sends the rows an edit took back.
+  async withSenderLock<T>(fn: () => Promise<T>, waitMs = 15_000): Promise<T | 'mixer-busy'> {
+    const until = Date.now() + waitMs;
+    while (this.senderBusy) {
+      if (Date.now() >= until) return 'mixer-busy';
+      await sleep(50);
+    }
+    this.senderBusy = true;
+    try {
+      return await fn();
+    } finally {
+      this.senderBusy = false;
+      const force = this.pendingForceDrain;
+      this.pendingForceDrain = false;
+      void this.drainToLiquidsoap(force);
+    }
+  }
+
+  // The head row that has left dj_queue on its way to air, or null. Only the
+  // head can be: the mixer takes rows in order. One telnet read.
+  async committedHead(): Promise<QueueItem | null> {
+    const head = this.upcoming[0];
+    if (!head?.sent) return null;
+    const { rid } = await liquidsoapControl.resolveDjQueueRidWithBed(head.track?.id || '', this.laterSentCopies(head));
+    return rid ? null : head;
+  }
+
+  // How many sent rows behind this one carry the same track. The mixer finds a
+  // row by track id, so this is how a track queued twice names the copy meant
+  // (liquidsoapControl.resolveDjQueueRidWithBed counts from the end).
+  laterSentCopies(item: QueueItem): number {
+    const id = item.track?.id;
+    const at = this.upcoming.indexOf(item);
+    if (!id || at < 0) return 0;
+    return this.upcoming.slice(at + 1).filter(i => i.sent && i.track?.id === id).length;
+  }
+
+  // Take a sent row back from the mixer so the drain sends it again, in its
+  // new place, with stamps for its new neighbours. Everything the drain stamped
+  // for the old neighbours goes: the pair crossfade, the cue points, the bed
+  // queued ahead of it, a rendered stem blend either side (the clip is pulled,
+  // the exit it replaced restored). The link stays: airIntro already drops one
+  // whose back-announce no longer matches what played before it (linkPrev).
+  // Effects the drain stripped stay stripped. An unsent row only drops an
+  // unpublished blend. Returns why it could not, and then changed nothing.
+  async takeBackForResend(item: QueueItem): Promise<'ok' | 'committed' | 'break-armed'> {
+    if (!item.sent) {
+      await this.discardUnpublishedBlend(item);
+      return 'ok';
+    }
+    // The silence of a pause-and-talk break sits in dj_queue ahead of the row
+    // with no id of its own to pull; leaving it would air dead air elsewhere.
+    if (queueEdit.breakArmedAhead(item)) return 'break-armed';
+    const id = item.track?.id || '';
+    const { rid, bedRid } = await liquidsoapControl.resolveDjQueueRidWithBed(id, this.laterSentCopies(item));
+    if (!rid || !(await liquidsoapControl.removeFromDjQueue(rid))) return 'committed';
+    // Unsent from here, before the awaits below: the reconcile sweep would
+    // otherwise find a confirmed row missing from dj_queue and drop it.
+    item.sent = false;
+    item.confirmedInLiquidsoap = false;
+    if (item.bedded && bedRid) {
+      if (!(await liquidsoapControl.removeFromDjQueue(bedRid).catch(() => false))) {
+        this.log('error', `orphan bed left in dj_queue after moving "${item.track?.title}"`);
+      }
+    }
+    if (item.stemSeam && id) {
+      const clipRid = await liquidsoapControl.resolveClipRid(id).catch(() => null);
+      if (clipRid) await liquidsoapControl.removeFromDjQueue(clipRid).catch(() => false);
+    }
+    if (item.stemBlend) {
+      const successor = this.upcoming[this.upcoming.indexOf(item) + 1];
+      if (successor?.track?.id) {
+        const clipRid = await liquidsoapControl.resolveClipRid(successor.track.id).catch(() => null);
+        const pulled = !!clipRid && await liquidsoapControl.removeFromDjQueue(clipRid).catch(() => false);
+        // The clip is this row's own render; once the mixer no longer holds it,
+        // nothing will. A clip still queued is left on disk for it to play.
+        if (pulled) await unlink(item.stemBlend.clipPath).catch(() => {});
+      }
+      const originalExit = item.stemBlend.originalExit;
+      for (const key of STEM_BLEND_EXIT_KEYS) {
+        delete item.track[key];
+        if (originalExit && key in originalExit) Object.assign(item.track, { [key]: originalExit[key] });
+      }
+      delete item.stemBlend;
+      if (successor) {
+        delete successor.stemSeam;
+        delete successor.stemCueInSec;
+        delete successor.cueInSec;
+      }
+    }
+    delete item.resolveProbeId;
+    delete item.bedded;
+    delete item.bedEntrySec;
+    delete item.bedDelaySec;
+    delete item.stemSeam;
+    delete item.stemCueInSec;
+    delete item.cueInSec;
+    delete item.cueOutSec;
+    delete item.lengthPolicyCommitted;
+    // The pair blend was sized for the old successor; the drain recomputes the
+    // ending canvas and the new pair's blend when it sends the row again.
+    delete item.track.crossSec;
+    return 'ok';
+  }
+
+  // Put the upcoming rows in `order` (row ids). Every sent row from the first
+  // place the order changes onward is taken back from the mixer first, last
+  // row first, and the drain sends them again in the new order. A row the
+  // mixer will not give back stops it there: the order stays as it was, and
+  // the rows already taken back are sent again in that order.
+  private async applyOrder(order: string[]): Promise<{ ok: true } | { ok: false; reason: 'committed' | 'break-armed' }> {
+    const before = this.upcoming.map(i => this.qidOf(i));
+    const k = queueEdit.firstDivergence(before, order);
+    if (k < 0) return { ok: true };
+    // A track queued twice needs no special case: each take-back names its own
+    // copy in the mixer (laterSentCopies), so a copy ahead of the change stays.
+    const toTake = this.upcoming.slice(k).filter(i => i.sent).reverse();
+    for (const item of toTake) {
+      const result = await this.takeBackForResend(item);
+      if (result !== 'ok') {
+        this.persist();
+        return { ok: false, reason: result };
+      }
+    }
+    // The take-backs awaited the mixer, and the queue went on living: a row
+    // pushed meanwhile is kept, after the rows the edit ordered (where push()
+    // put it), and a row that aired or was removed meanwhile stays gone.
+    const byQid = new Map(this.upcoming.map(i => [this.qidOf(i), i]));
+    this.upcoming = queueEdit.settleOrder(order, this.upcoming.map(i => this.qidOf(i)))
+      .map(q => byQid.get(q)!);
+    this.persist();
+    return { ok: true };
+  }
+
+  // Play next, up, down or to an index. See queue-edit-policy.ts for who may
+  // move what.
+  async moveUpcoming(qid: string, to: QueueMoveStep | number, expectRev: string): Promise<
+    | { ok: true; landedAfterCommitted: boolean; moved: boolean; direction?: 'next' | 'up' | 'down'; track?: { title?: string | null; artist?: string | null } }
+    | { ok: false; reason: QueueEditRefusal }
+  > {
+    // A stale edit is refused at once, never made to wait out a drain in
+    // flight first; the check runs again under the lock.
+    if (this.queueRevision() !== expectRev) return { ok: false, reason: 'queue-changed' };
+    const outcome = await this.withSenderLock(async () => {
+      if (this.queueRevision() !== expectRev) return { ok: false as const, reason: 'queue-changed' as const };
+      const item = this.upcoming.find(i => this.qidOf(i) === qid);
+      if (!item) return { ok: false as const, reason: 'not-queued' as const };
+      const refusal = queueEdit.moveRefusal(aiOnAir() ? 'auto' : 'manual', item);
+      if (refusal) return { ok: false as const, reason: refusal };
+      // Ask the mixer only when the move reaches the head. The read awaits,
+      // and a track that starts meanwhile changes the order: refused like any
+      // other stale edit, never planned from the order before it.
+      let committed: QueueItem | null = null;
+      if (queueEdit.moveReachesHead(this.upcoming.map(i => this.qidOf(i)), qid, to)) {
+        committed = await this.committedHead();
+        if (this.queueRevision() !== expectRev) return { ok: false as const, reason: 'queue-changed' as const };
+      }
+      const order = this.upcoming.map(i => this.qidOf(i));
+      const plan = queueEdit.planMove({ order, qid, to, committedQid: committed ? this.qidOf(committed) : null });
+      if (!plan.ok) return plan;
+      if (!plan.changed) return { ok: true as const, landedAfterCommitted: plan.landedAfterCommitted, moved: false };
+      const fromIdx = order.indexOf(qid);
+      const applied = await this.applyOrder(plan.order);
+      if (!applied.ok) return applied;
+      const toIdx = plan.order.indexOf(qid);
+      this.log('scheduler', `operator moved "${item.track?.title}" to ${plan.order.indexOf(qid) + 1} of ${plan.order.length}`
+        + (plan.landedAfterCommitted ? ' (after the track already on its way to air)' : ''));
+      return {
+        ok: true as const, landedAfterCommitted: plan.landedAfterCommitted, moved: true,
+        direction: to === 'next' ? 'next' as const : toIdx < fromIdx ? 'up' as const : 'down' as const,
+        track: { title: item.track?.title ?? null, artist: item.track?.artist ?? null },
+      };
+    });
+    return outcome === 'mixer-busy' ? { ok: false, reason: 'mixer-busy' } : outcome;
+  }
+
+  // Remove one row, named by its id and the revision it was read at (S2). The
+  // bare DELETE by track id stays on removeUpcoming, answering as before.
+  // `trackId` must match the row, so a stale console cannot name one row's
+  // id with another's track. A row with a break armed ahead of it stays.
+  async removeUpcomingChecked({ trackId, qid, expectRev }: { trackId: string; qid: string | null; expectRev: string | null }): Promise<
+    | { ok: true; track: { title?: string | null; artist?: string | null } }
+    | { ok: false; reason: QueueEditRefusal }
+  > {
+    // A stale edit is refused at once, never made to wait out a drain.
+    if (expectRev && this.queueRevision() !== expectRev) return { ok: false, reason: 'queue-changed' };
+    const outcome = await this.withSenderLock(async () => {
+      if (expectRev && this.queueRevision() !== expectRev) return { ok: false as const, reason: 'queue-changed' as const };
+      const item = qid
+        ? this.upcoming.find(i => this.qidOf(i) === qid && i.track?.id === trackId)
+        : this.upcoming.find(i => i.track?.id === trackId);
+      if (!item) return { ok: false as const, reason: 'not-queued' as const };
+      if (queueEdit.breakArmedAhead(item)) return { ok: false as const, reason: 'break-armed' as const };
+      const removed = await this.removeUpcomingItem(item);
+      if (!removed.ok) return { ok: false as const, reason: removed.reason === 'already-playing' ? 'committed' as const : 'not-queued' as const };
+      return { ok: true as const, track: { title: item.track?.title ?? null, artist: item.track?.artist ?? null } };
+    });
+    return outcome === 'mixer-busy' ? { ok: false, reason: 'mixer-busy' } : outcome;
+  }
+
+  // Clear upcoming: every row the mixer can still give back, in one press.
+  // Listener requests stay in Auto (queue-edit-policy.ts planClear). Then the
+  // same empty-slot gate a track start asks: in Auto the DJ picks again, in
+  // Manual the fallback playlist takes over.
+  async clearUpcoming(expectRev: string): Promise<
+    | { ok: true; removed: number; kept: { qid: string; reason: QueueClearKeptReason }[] }
+    | { ok: false; reason: QueueEditRefusal }
+  > {
+    if (this.queueRevision() !== expectRev) return { ok: false, reason: 'queue-changed' };
+    const outcome = await this.withSenderLock(async () => {
+      if (this.queueRevision() !== expectRev) return { ok: false as const, reason: 'queue-changed' as const };
+      const runsAs = aiOnAir() ? 'auto' : 'manual';
+      const plan = queueEdit.planClear(runsAs, this.upcoming.map(i => ({ ...i, qid: this.qidOf(i) })));
+      const kept: { qid: string; reason: QueueClearKeptReason }[] = [...plan.keep];
+      let removed = 0;
+      // Last first, so the head (the one row that may be committed) is asked last.
+      const byQid = new Map(this.upcoming.map(i => [this.qidOf(i), i]));
+      for (const qid of [...plan.remove].reverse()) {
+        const item = byQid.get(qid);
+        if (!item) continue;
+        // Its pause-and-talk silence sits in dj_queue with no id to pull, and
+        // would air as dead air with the row gone.
+        if (queueEdit.breakArmedAhead(item)) {
+          kept.push({ qid, reason: 'break-armed' });
+          continue;
+        }
+        const result = await this.removeUpcomingItem(item, 'operator cleared the queue —');
+        if (result.ok) removed++;
+        else kept.push({ qid, reason: result.reason === 'already-playing' ? 'committed' : 'mixer-refused' });
+      }
+      this.log('scheduler', `operator cleared the queue: ${removed} removed`
+        + (kept.length ? `, ${kept.length} kept (${[...new Set(kept.map(k => k.reason))].join(', ')})` : ''));
+      return { ok: true as const, removed, kept };
+    });
+    if (outcome === 'mixer-busy') return { ok: false, reason: 'mixer-busy' };
+    if (outcome.ok && this.upcoming.length === 0 && !this.pickerBusy) {
+      const closed = this.pickGateClosed();
+      if (closed) this.handOverToCoast(closed);
+      else this.runPickCycle({ isAutonomous: true });
+    }
+    return outcome;
   }
 
   // When will this queued item reach air? A FORECAST, and named as one.
@@ -5817,6 +6176,9 @@ class Queue {
 
   snapshot() {
     const mapItem = (i: QueueItem) => ({
+      // The row's own id, which a queue edit addresses (S2). Opaque and per
+      // row: a track id is not unique in the queue.
+      qid: this.qidOf(i),
       // Track id rides along so the admin dash can target rows for the
       // queue-cancel button (DELETE /dj/queue/:trackId); named to match the
       // subsonic_id already public on /now-playing.
@@ -5870,6 +6232,9 @@ class Queue {
       // off itself (schemas/transitions.ts seamReadSchema says the same on
       // GET /dj/seam). Absent on a station whose airsAt is the previous end.
       airsAtIs: 'fade-start' as const,
+      // The revision of the upcoming order (S2, queue-edit-policy.ts): an edit
+      // sends the one it read, and a stale one is refused with this order.
+      queueRev: this.queueRevision(),
       history: this.history.map(mapItem),
       // One operator-facing answer for the imminent FINALISED seam. Effect
       // flags live on opposite sides of the pair and remain proposals until
@@ -5940,6 +6305,7 @@ class Queue {
 export type QueueApi = InstanceType<typeof Queue>;
 
 export const queue = new Queue();
+setHostNameScene(() => queue.hostNameScene());
 
 // Every settings writer publishes through the cache. Refresh the same-show host
 // and synchronously detach obsolete uncommitted speech before any later await.
