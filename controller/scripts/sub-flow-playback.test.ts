@@ -188,7 +188,7 @@ test('speech waits for the mixer window and is cancelled if its publication beco
   const stale = airVoice(config.liquidsoap.sayFile, path, 'An outdated clip', 0, { beforeWrite: () => wanted });
   await checked;
   wanted = false;
-  assert.equal(await stale, null);
+  await assert.rejects(stale, { message: "Speech cancelled before broadcast publication" });
   await assert.rejects(() => stat(config.liquidsoap.sayFile));
   expectFlowPlayback(false);
 });
