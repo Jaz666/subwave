@@ -8,6 +8,54 @@
 
 import { z } from 'zod';
 
+// ─── from controller/src/schemas/access.ts ───────────────────────────────
+
+// Operator tokens (S6, getsubwave/subwave-pro#80, perminder-klair/subwave#1901):
+// a console pairs once with a code the admin makes in the web admin, then holds
+// a named, revocable token instead of the admin password. Each token carries
+// scopes, and every admin route needs one of them (access/scope-policy.ts).
+//
+// Zod only: this file is mirrored into the admin bundle.
+
+/** What a token may do. `read`: every admin read but the sensitive ones.
+ *  `air`: what goes on or comes off air (queue, say, drops, segments, skills,
+ *  jingles, effects, skip, fade, the mode). `shows`: takeovers and the
+ *  schedule. `stream`: the mixer and the streams. `mic`: the live mic,
+ *  reserved. `admin`: everything, tokens included. */
+export const TOKEN_SCOPES = ['read', 'air', 'shows', 'stream', 'mic', 'admin'] as const;
+export type TokenScope = (typeof TOKEN_SCOPES)[number];
+
+/** A pairing code: six digits, once, for five minutes. */
+export const PAIR_CODE_LENGTH = 6;
+
+/** POST /tokens/pair: the admin makes a code for these scopes. */
+export const pairCodeBodySchema = z.object({
+  scopes: z.array(z.enum(TOKEN_SCOPES, { error: 'unknown scope' })).min(1, 'choose at least one scope').max(TOKEN_SCOPES.length),
+});
+export type PairCodeBody = z.infer<typeof pairCodeBodySchema>;
+
+/** POST /pair: a console trades the code for its token, naming itself. */
+export const pairBodySchema = z.object({
+  code: z.string().trim().regex(new RegExp(`^\\d{${PAIR_CODE_LENGTH}}$`), `the code is ${PAIR_CODE_LENGTH} digits`),
+  name: z.string().trim().min(1, 'name this device').max(60, 'at most 60 characters'),
+});
+export type PairBody = z.infer<typeof pairBodySchema>;
+
+/** A token as every read shows it: never its secret or hash. */
+export interface TokenView {
+  id: string;
+  name: string;
+  scopes: TokenScope[];
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+/** GET /tokens: the paired tokens and the live code's status (never the code). */
+export interface TokensRead {
+  tokens: TokenView[];
+  pairCode: { scopes: TokenScope[]; expiresAt: string; triesLeft: number } | null;
+}
+
 // ─── from controller/src/schemas/blocklist.ts ────────────────────────────
 
 // Shared never-play blocklist schema (#1300 FR 1): the rule-entry shape
@@ -345,6 +393,28 @@ export const skipBodySchema = z.preprocess(
 );
 
 export type SkipBody = z.infer<typeof skipBodySchema>;
+
+/**
+ * Fade out now (S7), `POST /dj/fade`: the skip's body, so `expectId` makes it
+ * a targeted fade refused once that track has gone. No length: the station
+ * decides it (broadcast/fade-policy.ts) and the answer reports it.
+ */
+export const fadeBodySchema = skipBodySchema;
+export type FadeBody = SkipBody;
+
+/**
+ * Why a fade faded nothing (the `reason` of its 409/503): the targeted skip's
+ * four, and
+ *   * `ending`: the track ends on its own sooner than a fade would (it is
+ *     inside the fade plus its own crossfade);
+ *   * `already-fading`: a fade is running;
+ *   * `nothing-on-air`: the station has no track on air it knows of;
+ *   * `blend-queued`: a rendered stem-blend clip waits behind the track, and
+ *     it carries the track's own tail, so a fade would end in it at full level;
+ *   * `mixer-too-old`: the mixer has no `fade_out` (an older broadcast image).
+ */
+export const FADE_REFUSAL_REASONS = [...SKIP_REFUSAL_REASONS, 'ending', 'already-fading', 'nothing-on-air', 'blend-queued', 'mixer-too-old'] as const;
+export type FadeRefusalReason = (typeof FADE_REFUSAL_REASONS)[number];
 
 // ─── from controller/src/schemas/file-format.ts ──────────────────────────
 
@@ -2832,8 +2902,9 @@ export type QueueClearBody = z.infer<typeof queueClearBodySchema>;
  *   * `queue-changed`: the queue is not the one `expectRev` was read from.
  *     The answer carries the order now.
  *   * `not-queued`: no upcoming row has that qid (it aired or was removed).
- *   * `committed`: the row has left the mixer's queue on its way to air, or
- *     the move would put a row ahead of one that has. Nothing goes ahead of it.
+ *   * `committed`: the row the mixer takes next has left its queue on its
+ *     way to air, and this edit would move it or put a row ahead of it.
+ *     Only ever that one row: nothing goes ahead of it until it airs.
  *   * `break-armed`: a pause-and-talk break is queued in the mixer ahead of the
  *     row, and the break cannot be taken back with it.
  *   * `ai-pick`: in Auto, the AI's own picks keep their places; the operator's
@@ -2841,14 +2912,17 @@ export type QueueClearBody = z.infer<typeof queueClearBodySchema>;
  *   * `out-of-range`: up from the top, down from the bottom, or an index past
  *     the end.
  *   * `mixer-busy`: the station was handing a track to the mixer for longer
- *     than an edit waits. Nothing moved; try again.
+ *     than an edit waits, or the mixer would not give back a row behind the
+ *     one it takes next just then. Nothing moved; try again in a moment.
  */
 export const QUEUE_EDIT_REFUSALS = [
   'queue-changed', 'not-queued', 'committed', 'break-armed', 'ai-pick', 'out-of-range', 'mixer-busy',
 ] as const;
 export type QueueEditRefusal = (typeof QUEUE_EDIT_REFUSALS)[number];
 
-/** Why Clear upcoming left a row in place. `break-armed`: a pause-and-talk
+/** Why Clear upcoming left a row in place. `committed`: the row the mixer
+ *  takes next, already on its way to air. `mixer-refused`: a row behind it
+ *  the mixer would not give back just then. `break-armed`: a pause-and-talk
  *  break is in the mixer ahead of it, and its silence cannot be taken back. */
 export const QUEUE_CLEAR_KEPT_REASONS = ['committed', 'listener-request', 'mixer-refused', 'break-armed'] as const;
 export type QueueClearKeptReason = (typeof QUEUE_CLEAR_KEPT_REASONS)[number];
@@ -4165,6 +4239,24 @@ export const autoReturnMinutesSchema = settingsIntLike(
 
 export const autoReturnPatchSchema = settingsBlockOf({
   minutes: autoReturnMinutesSchema,
+});
+
+// The live mic (S20, routes/mic.ts). `enabled` builds the mixer's harbor
+// input, so it takes a mixer restart and is off by default: a station that
+// never turns it on runs exactly as before. `maxSeconds` is how long a DJ may
+// hold the music for one break; the hold is that long, so the mixer ends a
+// break nobody closes by itself. It can change, never turn off.
+export const MIC_MAX_SECONDS_BOUNDS: SettingsNumericBound = { min: 30, max: 600 };
+export const MIC_MAX_SECONDS_DEFAULT = 180;
+
+export const micMaxSecondsSchema = settingsIntLike(
+  MIC_MAX_SECONDS_BOUNDS,
+  `mic.maxSeconds must be int in [${MIC_MAX_SECONDS_BOUNDS.min}, ${MIC_MAX_SECONDS_BOUNDS.max}]`,
+);
+
+export const micPatchSchema = settingsBlockOf({
+  enabled: settingsBoolLike(),
+  maxSeconds: micMaxSecondsSchema,
 });
 
 // Per-effect kill switches for the DJ transition kit (#1565). A nested block
@@ -5976,6 +6068,11 @@ function showObjectSchema(ctx: ShowSchemaContext) {
           .max(SHOW_DESCRIPTION_MAX, `description must be 0-${SHOW_DESCRIPTION_MAX} chars`)
           .default(''),
       ),
+      // Listener requests closed while this show is on air (a live set, an
+      // album played start to finish). Off by default, and off is requests as
+      // they always were. The decision is util/requests-open.ts; operator
+      // pushes never pass through it. Declared last for the key order.
+      closeRequests: showBool(),
     })
     // Needs two fields at once, so it cannot live on guestPersonaIds.
     .check((c) => {
@@ -6996,6 +7093,28 @@ export const seamMarkersSchema = z.object({
   }).optional(),
 });
 
+/**
+ * Fade out now (S7, `POST /dj/fade`): a fade while it runs, as the answer and
+ * the admin seam read carry it. The one definition of the shape: the queue
+ * keeps it (broadcast/fade-policy.ts `FadeState`) and the seam read passes it on.
+ *   * `startedAt`: epoch ms the mixer started the ramp (the live edge);
+ *   * `next`: what follows the fade. `queued` once the held pick is committed
+ *     in the mixer before the fade ends, `fallback` when nothing is queued or
+ *     the commit did not land in time, `pending` while the commit is still
+ *     being waited on (as skip's `pending`/`committed`).
+ */
+export const FADE_NEXT = ['queued', 'fallback', 'pending'] as const;
+export const fadeStateSchema = z.object({
+  trackId: z.string().nullable(),
+  title: z.string().nullable(),
+  artist: z.string().nullable(),
+  startedAt: z.number(),
+  durationSec: z.number(),
+  next: z.enum(FADE_NEXT),
+});
+export type FadeState = z.infer<typeof fadeStateSchema>;
+export type FadeNext = (typeof FADE_NEXT)[number];
+
 export const seamReadSchema = z.object({
   /** When the controller answered. */
   asOf: z.number(),
@@ -7020,6 +7139,12 @@ export const seamReadSchema = z.object({
   /** The latest start stamp of each marker, on the mixer's clock. A marker
    *  file is never deleted, so a stamp can be old: compare it with asOf. */
   markers: seamMarkersSchema,
+  /** Fade out now (S7): present on a station that has POST /dj/fade, with the
+   *  length a fade would run, so a console can show the control and state it
+   *  before the press. Absent on an older station. */
+  fadeOut: z.object({ durationSec: z.number() }).optional(),
+  /** The fade running now (fadeStateSchema). Absent while nothing fades. */
+  fade: fadeStateSchema.optional(),
 });
 
 export type SeamDrop = z.infer<typeof seamDropSchema>;

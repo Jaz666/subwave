@@ -5,10 +5,11 @@ import express from 'express';
 import cron from 'node-cron';
 import AdmZip from 'adm-zip';
 import { requireAdmin } from '../middleware/auth.js';
+import { actorName } from '../access/actor.js';
 import { recordOperatorPress, withOperatorPress } from '../broadcast/operator-lines.js';
 import { operatorOnAir } from '../middleware/operator-on-air.js';
 import * as blocklist from '../music/blocklist.js';
-import { zipUpload } from '../middleware/upload.js';
+import { audioUpload, zipUpload } from '../middleware/upload.js';
 import { queue } from '../broadcast/queue.js';
 import * as dj from '../llm/dj.js';
 import * as subsonic from '../music/subsonic.js';
@@ -19,6 +20,7 @@ import { runStationId, runHourlyCheck, runLink, runBanter, runProgrammeIntro, ru
 import { skillCatalog, runCapability, effectiveContextFields } from '../skills/_agent.js';
 import * as sfxLib from '../broadcast/sfx.js';
 import { VERBATIM_META } from '../broadcast/prompt-memory.js';
+import { DROP_MAX_BYTES, DropRefused, dropBoothText, dropCapability, importDrop, newDropId, PLACED_DIR } from '../broadcast/voice-drop.js';
 import { loadSkills, loadedCapabilities, parseFrontmatter, parseTags, SEEDED_KINDS, RESERVED_KINDS, SLUG_RE, readTemplate, listCommunitySkills, readCommunitySkill } from '../skills/loader.js';
 import { communitySkillConfig } from '../community/registry.js';
 import { skillFieldsFrom, type SkillFileParsed, type SkillVoiceSlot } from '../schemas/skill.js';
@@ -63,6 +65,9 @@ import { planBlock, blockLabel, blockPlayableSec, type BlockSong } from '../broa
 import {
   queueBlockSchema,
   skipBodySchema,
+  fadeBodySchema,
+  type FadeBody,
+  type FadeRefusalReason,
   QUEUE_BLOCK_ARTIST_LIMIT_DEFAULT,
   QUEUE_BLOCK_MAX_TRACKS,
   type QueueBlockBody,
@@ -776,6 +781,78 @@ router.post('/dj/say', requireAdmin, operatorOnAir, async (req, res) => {
   }
 });
 
+// Voice drops (broadcast/voice-drop.ts): the operator's own recording, aired
+// like a RAW line. A console reads GET first, and an older station's 404 is
+// its answer that drops aren't taken here.
+router.get('/dj/drop', requireAdmin, async (_req, res) => {
+  res.json(await dropCapability());
+});
+
+// Why a placed drop's change can't take it (place or take back). A row whose
+// bed is already queued is taken back and sent again when its drops no longer
+// fit that bed (queue.refitBedForDrops), which a queue edit's refusals can stop.
+const DROP_REFUSALS = {
+  'not-queued': 'that track is no longer queued',
+  airing: 'that track has started, so its change has passed',
+  'break-armed': 'a pause-and-talk break is armed in the queue behind that track, so its bed cannot be resized',
+  'mixer-busy': 'the mixer is busy; try again',
+} as const;
+
+// The take arrives as the multipart field `file`. Without `before` it airs at
+// once over the lowered music, on the voice chain behind any speech already
+// queued. With `before` (a queued row's qid, as GET /state names it) it waits
+// in the queue and airs at the change into that track, in place of its link.
+router.post('/dj/drop', requireAdmin, operatorOnAir, audioUpload('file', DROP_MAX_BYTES), async (req, res) => {
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: 'file is required' });
+  const before = typeof req.body?.before === 'string' ? req.body.before.trim() : '';
+  let drop: { wavPath: string; durationSec: number };
+  try {
+    drop = await importDrop(file.buffer, file.originalname, before ? { dir: PLACED_DIR } : {});
+  } catch (err) {
+    if (err instanceof DropRefused) return res.status(err.status).json({ error: err.message });
+    queue.log('error', `/dj/drop import failed: ${(err as Error).message}`);
+    return res.status(500).json({ error: (err as Error).message });
+  }
+  if (before) {
+    const by = actorName();
+    const placed = await queue.placeDrop(before, { id: newDropId(), wavPath: drop.wavPath, durationSec: drop.durationSec, ...(by ? { by } : {}) });
+    if (!placed.ok) {
+      await rm(drop.wavPath, { force: true });
+      return res.status(placed.reason === 'mixer-busy' ? 503 : 409).json({ error: DROP_REFUSALS[placed.reason], reason: placed.reason });
+    }
+    const id = placed.item.drops!.at(-1)!.id;
+    return res.json({ ok: true, placed: { id, before, durationSec: drop.durationSec } });
+  }
+  try {
+    // The booth line for this press is written when the drop airs, beside it
+    // (operator-lines.ts); a drop that never airs writes none.
+    const outcome = await withOperatorPress({ action: 'drop' }, () =>
+      queue.announce(dropBoothText(drop.durationSec), 'dj-speak', { clip: drop.wavPath, meta: { ...VERBATIM_META } }));
+    if (!outcome.accepted) {
+      await rm(drop.wavPath, { force: true });
+      return res.status(502).json({ error: 'nothing aired, see the booth log' });
+    }
+    res.json({ ok: true, durationSec: drop.durationSec, deferred: outcome.deferred });
+  } catch (err) {
+    await rm(drop.wavPath, { force: true });
+    queue.log('error', `/dj/drop failed: ${(err as Error).message}`);
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// Takes a placed drop back out of the queue, before its change starts. Both
+// refusals are 409, as a queue edit's are: `airing` once its change has
+// started, `not-queued` once it aired, went with its row, or never was.
+router.delete('/dj/drop/:id', requireAdmin, operatorOnAir, async (req, res) => {
+  const removed = await queue.removeDrop(req.params.id);
+  if (removed.ok) return res.json({ ok: true });
+  res.status(removed.reason === 'mixer-busy' ? 503 : 409).json({
+    error: removed.reason === 'not-queued' ? 'that drop is no longer in the queue' : DROP_REFUSALS[removed.reason],
+    reason: removed.reason,
+  });
+});
+
 // Fire a voice segment on demand. Keyed on the one list (schemas/dj.ts
 // DJ_SEGMENT_TYPES), so a type there without a runner does not compile.
 const SEGMENTS: Record<DjSegmentType, () => Promise<string | null>> = {
@@ -904,6 +981,47 @@ router.get('/dj/seam', requireAdmin, (_req, res) => {
   }
 });
 
+// Fade out now (S7, perminder-klair/subwave-pro#54; rules in
+// broadcast/fade-policy.ts, the ramp in radio.liq's FADE OUT NOW block). Ends
+// the track on air with a fade instead of skip's hard cut: the mixer ramps the
+// music to silence over the station's fade length, then skips, so the next
+// queued track (else the fallback) starts as the fade ends. Body: { expectId? },
+// which makes it targeted, as for skip.
+// 200 { ok, fade: { trackId, title, artist, startedAt, durationSec, next }, next:
+// 'pending' | 'fallback' }: `pending` while the held pick is still being
+// committed (the press never waits for it), and the seam read's `fade.next`
+// then says `queued` or `fallback`. While it runs, GET /dj/seam carries `fade`; every
+// seam read carries `fadeOut.durationSec`, which is how a console knows the
+// station has this. Admin only; a token will need the `air` scope (S6).
+const FADE_REFUSAL_MESSAGES: Record<FadeRefusalReason, string> = {
+  ...SKIP_REFUSAL_MESSAGES,
+  ending: 'that track ends on its own sooner than a fade would — nothing faded',
+  'already-fading': 'a fade is already running',
+  'nothing-on-air': 'the station has no track on air it knows of — nothing faded',
+  'blend-queued': 'a stem blend is queued behind this track, and it would bring the track back after the fade — nothing faded',
+  'mixer-too-old': 'the mixer has no fade: rebuild the broadcast image (docker compose up -d --build broadcast)',
+};
+
+router.post('/dj/fade', requireAdmin, operatorOnAir, validateBody(fadeBodySchema), async (req, res) => {
+  const { expectId } = req.body as FadeBody;
+  try {
+    const result = await queue.fadeOutNow(expectId ?? null);
+    if (!result.ok) {
+      queue.log('scheduler', `operator fade refused — ${FADE_REFUSAL_MESSAGES[result.reason]}`, { reason: result.reason, expectId });
+      return res.status(result.reason === 'mixer-too-old' ? 503 : 409).json({
+        error: FADE_REFUSAL_MESSAGES[result.reason],
+        reason: result.reason,
+        ...(result.onAirId !== undefined ? { onAirId: result.onAirId } : {}),
+      });
+    }
+    recordOperatorPress({ action: 'fade', track: { title: result.fade.title, artist: result.fade.artist } });
+    res.json({ ok: true, fade: result.fade, next: result.next });
+  } catch (err) {
+    queue.log('error', `/dj/fade failed: ${(err as Error).message}`);
+    res.status(502).json({ error: (err as Error).message });
+  }
+});
+
 // Force-end the current track. Admin-only: there is no listener-facing skip.
 // Commits the queued pick first (#1300) so the skip airs what the admin queue
 // shows as next rather than an auto.m3u fill; the response says which happened.
@@ -975,7 +1093,7 @@ const QUEUE_EDIT_MESSAGES: Record<QueueEditRefusal, string> = {
   'break-armed': 'a pause-and-talk break is queued ahead of that track, so it cannot move',
   'ai-pick': 'in Auto the DJ\'s own picks keep their places: move your rows around them, or switch to Manual',
   'out-of-range': 'there is no place there to move it to',
-  'mixer-busy': 'the station was busy handing a track to the mixer, so nothing moved: try again',
+  'mixer-busy': 'the mixer was busy with the queue just then, so nothing moved: try again in a moment',
 };
 
 /** The order as it is now: the revision and the upcoming rows of GET /state. */
@@ -1200,6 +1318,8 @@ router.post('/dj/queue-track', requireAdmin, operatorOnAir, async (req, res) => 
       // The blocklist is absolute: even manual queueing is refused.
       return res.status(409).json({ error: 'track is on the never-play blocklist — unblock it first (Library → Blocked)' });
     }
+    // Once push() took it: the booth says what the operator queued.
+    if (queuePosition >= 0) recordOperatorPress({ action: 'queue', track: { title: track.title, artist: track.artist || null } });
     res.json({
       ok: true,
       track: { title: track.title, artist: track.artist || null },
@@ -1385,6 +1505,7 @@ router.post(
           if (item.block?.id === blockId) item.block.size = queued;
         }
       }
+      recordOperatorPress({ action: 'queue', block: { label, size: queued } });
 
       // Does the block run past the next show change? WARN ONLY (#1622 FR 4):
       // cutting it would contradict "an explicit operator action always fires",

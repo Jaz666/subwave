@@ -51,6 +51,7 @@ starve_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/starve")
 voice_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/voice")
 intro_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/intro")
 jingle_overlay_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/jingle-overlay")
+mic_hold_tmp_dir = ensure_tmp_dir("#{state_dir}/tmp/mic-hold")
 
 # MUSIC STARVE GUARD (#1300 bug 7) — the latch only; its tick is registered far
 # below, after idle_mode exists. Declared here because the jingles gate reads it
@@ -72,6 +73,26 @@ bed_on_air = ref(false)
 # on voice_queue. Keep jingles unavailable across BOTH halves; voice_until then
 # carries the gate from the first spoken sample through its tail.
 pause_talk_on_air = ref(false)
+
+# LIVE MIC (S20) — a DJ live between tracks. The controller queues a silent
+# `subwave_kind="mic-hold"` item as long as the mic's limit, the same shape as
+# a pause-talk silence, and the DJ's voice joins from input.harbor (below) as
+# its own duck layer. Closing the mic skips the hold (`mic_hold_end`), so the
+# next track starts; a hold nobody ends runs out on its own, so a controller
+# that dies leaves at most one limit of silence. Jingles stay off for the hold.
+mic_hold_on_air = ref(false)
+mic_hold_id = ref("")
+# A hold cancelled where `mic_hold_cancel` could not reach it: its next.txt
+# write not yet polled (the controller's write returns before poll_queue takes
+# it, up to a second), or taken as the next source and out of dj_queue's
+# visible list. Its id is remembered and `on_meta` skips the hold as it airs,
+# so a disarmed mic costs a short gap, never a whole limit of silence
+# (scripts/liquidsoap-mic-hold.py). Kept to the last few ids.
+mic_hold_cancelled = ref([])
+# The skip that ends a cancelled hold, and the id it is for. on_meta clears the
+# id on every new item, so a delayed skip never cuts the track after the hold.
+mic_hold_skip_id = ref("")
+mic_hold_skip = ref(fun () -> ())
 
 # Voice-on-air DEADLINE for the jingle gates, keeping the rotate from handing a
 # stinger to the music chain while a DJ clip is on air (#997 covered only the
@@ -201,6 +222,23 @@ if file.exists("#{state_dir}/liquidsoap_opus_enabled.txt") then
 end
 
 opus_bitrate := burst_bitrate("SUBWAVE_OPUS_BITRATE", "liquidsoap_opus_bitrate.txt", 96)
+
+# Opt IN to the live mic (S20): builds input.harbor on MIC_PORT, inside the
+# station's network only (no compose file publishes it), with the password the
+# controller writes. Off, or with no password, nothing listens.
+MIC_PORT = 7703
+mic_enabled = ref(false)
+mic_password = ref("")
+if file.exists("#{state_dir}/liquidsoap_mic_enabled.txt") then
+  mic_enabled := (string.trim(file.contents("#{state_dir}/liquidsoap_mic_enabled.txt")) == "true")
+end
+if file.exists("#{state_dir}/liquidsoap_mic_password.txt") then
+  mic_password := string.trim(file.contents("#{state_dir}/liquidsoap_mic_password.txt"))
+end
+if mic_enabled() and string.length(mic_password()) < 16 then
+  log("live mic: enabled but no password file, so it stays off")
+  mic_enabled := false
+end
 
 # Opt IN to the AAC-LC mount — for external players that decode AAC but not
 # Opus. No resample.
@@ -1745,7 +1783,7 @@ music =
     # bug 7, measured on the baked image). Once it latches the gate is asked
     # every cycle again, as before, and cuts the clip on air.
     jingles = source.available(jingles, track_sensitive={rotate_jingle_on_air() and not music_starved()}, {
-      not bed_on_air() and not pause_talk_on_air() and not jingle_now_on_air() and
+      not bed_on_air() and not pause_talk_on_air() and not mic_hold_on_air() and not jingle_now_on_air() and
       time() > voice_until() and not music_starved()
     })
     # Mark a stinger for dj_transition's JINGLE SEAMS rule, and as the rotate's
@@ -1779,7 +1817,7 @@ music = switch(
   id="music_with_jingle_now",
   track_sensitive=true,
   [
-    ({not bed_on_air() and not pause_talk_on_air() and time() > voice_until()}, jingle_now),
+    ({not bed_on_air() and not pause_talk_on_air() and not mic_hold_on_air() and time() > voice_until()}, jingle_now),
     ({true}, music)
   ]
 )
@@ -1890,11 +1928,82 @@ music = amplify(override="liq_amplify", 1., music)
 # The cross_stamps rewrite (see CROSS STAMPS above dj_transition) runs right
 # here, on the source cross reads, and below every on_metadata consumer, so
 # now-playing and the ICY title never see the rewritten keys.
+# FADE OUT NOW (S7, POST /dj/fade). The operator ends the track on air with a
+# fade instead of skip's hard cut. `fade_out <seconds>` (below, beside `skip`)
+# starts a linear ramp to silence on the music bus, and when it reaches zero the
+# mixer skips the track itself, so the next one starts as the fade ends. The
+# mixer owns the timing; the controller only asks.
+#
+# The gain rides the music bus where it enters the first duck, as a per-frame
+# track.audio.amplify gain (never a source-level wrapper, the 2^depth walk rule):
+# music and bed fade, the voice, link and effect layers do not, so a host
+# talking over the fade keeps talking. It reads refs and the clock only.
+#
+# The skip that ends a fade takes NO crossfade. A skip hands `cross` an ordinary
+# transition whose outgoing side is the faded track's own buffered tail, and the
+# bus gain is downstream of `cross`, so resetting it at the skip brought that
+# tail back at full level for the length of the crossfade (measured live on
+# 2.4.6: -44.7 dBFS at the end of the ramp, then -26 dBFS of the old track for
+# ~5 s). So the delayed skip raises `fade_out_skip_pending`, and the transition
+# `cross` asks for next (fade_out_transition, wrapping dj_transition) answers
+# with the incoming track alone and puts the gain back to 1, on the streaming
+# thread, at the seam itself. Nothing else is built for that seam.
+#
+# An operator skip while a fade runs is that same hard switch (fade_out_skip,
+# beside the `skip` command), never a crossfade that brings the faded track
+# back up. Every new item on music_meta (on_meta), unless that skip is still
+# pending, and idle_on cancel a fade in progress, and the generation stops a
+# delayed skip from cutting the track after the one it was meant for (an
+# operator skip mid-fade, a pause). If no seam follows the skip (nothing ready), a safety net
+# puts the gain back after 3 s, so the dead-air guard below is never muted. The
+# controller refuses a fade that would still be running when the track's own
+# crossfade starts, so a natural next track never cancels the ramp half-way.
+fade_out_start = ref(-1.)
+fade_out_dur = ref(0.)
+fade_out_gen = ref(0)
+fade_out_skip_pending = ref(false)
+
+def fade_out_gain() =
+  start = fade_out_start()
+  if start < 0. then
+    1.
+  else
+    g = 1. - (time() - start) / fade_out_dur()
+    if g < 0. then 0. elsif g > 1. then 1. else g end
+  end
+end
+
+def cancel_fade_out() =
+  fade_out_gen := fade_out_gen() + 1
+  fade_out_skip_pending := false
+  fade_out_start := -1.
+end
+
+# on_meta: something new reached the music chain, so whatever a fade was ending
+# is over; but not while a fade's own skip waits for its seam, which resets the
+# gain itself. A function, so on_meta keeps one branch per kind of item.
+def fade_out_on_new_item() =
+  if not fade_out_skip_pending() then cancel_fade_out() end
+end
+
+# The seam after a fade's own skip: the incoming track alone, no tail.
+def fade_out_transition(a, b) =
+  if fade_out_skip_pending() then
+    fade_out_skip_pending := false
+    fade_out_start := -1.
+    log("Fade out: hard switch to the next track, no crossfade")
+    (b.source : source)
+  else
+    dj_transition(a, b)
+  end
+end
+
 music = metadata.map(update=true, strip=true, cross_stamps, music)
 music = cross(
   duration=crossfade_duration(),
   persist_override=true,
-  dj_transition,
+  # dj_transition, except the seam after a fade's own skip (FADE OUT NOW above).
+  fade_out_transition,
   music
 )
 
@@ -1913,7 +2022,7 @@ intro_queue = request.queue(id="intro_queue")
 # checked once, when the offer is consumed (jingle_overlay_safe, below).
 def jingle_overlay_live_safe() =
   stream_on() and not idle_mode() and not music_starved() and
-  source.is_ready(music_meta) and not bed_on_air() and not pause_talk_on_air() and
+  source.is_ready(music_meta) and not bed_on_air() and not pause_talk_on_air() and not mic_hold_on_air() and
   source.remaining(voice_queue) <= 0. and list.length(voice_queue.queue()) == 0
 end
 
@@ -2402,7 +2511,8 @@ ducked = smooth_add_track(
   # heavy duck: 0.22 (the default) drops the music to ~-13 dB under solo voice
   p={duck_voice()},
   clock=music_bus,
-  normal=bus_tracks.audio,
+  # Fade out now (above): 1 except while an operator fade runs.
+  normal=track.audio.amplify(override=null, fade_out_gain, bus_tracks.audio),
   special=voice
 )
 
@@ -2427,6 +2537,36 @@ radio = smooth_add_track(
   normal=radio,
   special=sfx_bed
 )
+# LIVE MIC (S20) on top: the DJ's own voice from input.harbor, through the
+# same mic_chain as the host's clips. The controller connects only while a
+# mic hold is on air, so between breaks the layer is silent and the music is
+# never ducked by it. Built only when the mic is enabled. A small buffer: the
+# spike (getsubwave/desktop#25) measured no dropouts at 0.1 s locally, so
+# 0.25 s leaves room for a real network's jitter; a source that runs dry is
+# simply unready, so a stalled mic never stops the streaming thread.
+radio =
+  if mic_enabled() then
+    live_mic = input.harbor(
+      "mic",
+      port=MIC_PORT,
+      user="source",
+      password=mic_password(),
+      buffer=0.25,
+      max=1.25,
+      timeout=2.
+    )
+    live_mic.on_connect(synchronous=false, fun (_) -> log("live mic: connected"))
+    live_mic.on_disconnect(synchronous=false, fun () -> log("live mic: disconnected"))
+    smooth_add_track(
+      duration=0.3,
+      p={duck_voice()},
+      clock=music_bus,
+      normal=radio,
+      special=mic_chain(live_mic)
+    )
+  else
+    radio
+  end
 radio = source(bus_tracks.{audio = radio})
 
 # Neither the jingle rotate nor the emergency dead-air fallback can sit here —
@@ -2587,19 +2727,70 @@ radio = compress(
 radio = metadata.map(update=false, strip=true, fun(_) -> [], radio)
 radio = insert_metadata(radio)
 
+# The delayed skip of a cancelled live mic hold (on_meta): only while that hold
+# is still the item on the music chain, so it never cuts the track after it.
+# Never raises: it runs in a thread.run callback.
+def skip_cancelled_mic_hold(hold) =
+  if mic_hold_skip_id() == hold then
+    mic_hold_skip_id := ""
+    skip_hold = mic_hold_skip()
+    try
+      skip_hold()
+    catch err do
+      log(label="subwave", "cancelled mic hold skip failed (#{err})")
+    end
+  end
+end
+
 def on_meta(m) =
+  # Something new reached the music chain: whatever a fade was ending is over.
+  # Not while a fade's own skip waits for its seam: that seam resets the gain.
+  fade_out_on_new_item()
   title = m["title"]
   artist = m["artist"]
   album = m["album"]
   filename = m["filename"]
   subsonic_id = m["subsonic_id"]
+  # A live mic's hold is on air until the next item's metadata arrives.
+  mic_hold_on_air := false
+  mic_hold_skip_id := ""
   # BEDS — an instrumental the controller pushed into dj_queue for the DJ to
   # talk over BETWEEN songs (broadcast/beds.ts). It rides the music chain but is
   # NOT a song: never reaches now-playing.json, never pushes an ICY title. It
   # carries no title/artist, so it must branch BEFORE the gate below, which
   # would drop it silently — this marker is the only way the controller learns
   # "bed on air, air the link now".
-  if m["subwave_kind"] == "pause-talk" then
+  if m["subwave_kind"] == "mic-hold" and list.mem(m["subwave_mic_id"], mic_hold_cancelled()) then
+    # A hold cancelled while the mixer already held it: not a break. Skipped
+    # once the crossfade into it has run, so the skip lands on the hold itself.
+    hold = m["subwave_mic_id"]
+    jingle_now_on_air := false
+    bed_on_air := false
+    pause_talk_on_air := false
+    mic_hold_cancelled := list.filter(fun (h) -> h != hold, mic_hold_cancelled())
+    mic_hold_skip_id := hold
+    log("on_meta: live mic hold #{hold} was cancelled, skipping it")
+    thread.run(delay=crossfade_duration() + 1., fun () -> skip_cancelled_mic_hold(hold))
+  elsif m["subwave_kind"] == "mic-hold" then
+    # LIVE MIC: the music holds while the DJ talks. Not a song: no
+    # now-playing.json, no ICY title. The marker is how the controller learns
+    # the break has started and opens the mic.
+    jingle_now_on_air := false
+    bed_on_air := false
+    pause_talk_on_air := false
+    mic_hold_on_air := true
+    mic_hold_id := m["subwave_mic_id"]
+    log("on_meta: live mic hold started (#{mic_hold_id()})")
+    file.write(
+      data=json.stringify(compact=true, {
+        holdId = m["subwave_mic_id"],
+        startedAt = time()
+      }),
+      atomic=true,
+      temp_dir=mic_hold_tmp_dir,
+      "#{state_dir}/mic-hold-playing.json"
+    )
+  elsif m["subwave_kind"] == "pause-talk" then
     jingle_now_on_air := false
     bed_on_air := false
     pause_talk_on_air := true
@@ -2978,6 +3169,8 @@ server.register(
       log("Idle gate ON via server command — programme paused, mounts stay up")
     end
     cancel_jingle_overlay()
+    # A fade cannot finish while the chain is frozen; the track resumes whole.
+    cancel_fade_out()
     idle_mode := true
     "OK"
   end
@@ -3007,14 +3200,79 @@ server.register(
 # Skip the current track: .skip() on the final source propagates down the chain
 # and force-ends the track, after which cross runs the normal dj_transition into
 # the next one (dj_queue item, else auto).
+# Fade out now: the skip that ends a fade, the fade's own or an operator skip
+# while one runs. A hard switch, never a crossfade: it raises
+# `fade_out_skip_pending`, so the seam it causes (fade_out_transition) takes the
+# incoming track alone and resets the gain there. An ordinary crossfade would
+# air the faded track's buffered tail, and the gain jumps back to 1 when the
+# next item starts (on_meta), so the faded track came back at full level for
+# the length of the crossfade. It bumps the generation, so a fade's delayed
+# skip still waiting stands down, and the safety net puts the gain back if no
+# seam follows (nothing ready), so the dead-air guard is never muted.
+def fade_out_skip() =
+  fade_out_gen := fade_out_gen() + 1
+  gen = fade_out_gen()
+  fade_out_skip_pending := true
+  try
+    radio.skip()
+  catch err do
+    log(label="subwave", "fade_out skip failed (#{err})")
+  end
+  thread.run(delay=3., fun () -> begin
+    if fade_out_skip_pending() and fade_out_gen() == gen then
+      log(label="subwave", "fade_out: no seam followed the skip, gain restored")
+      cancel_fade_out()
+    end
+  end)
+end
+
+# The cancelled mic hold's skip (on_meta above), as `skip` takes it.
+mic_hold_skip := fun () -> if fade_out_start() >= 0. then fade_out_skip() else radio.skip() end
+
 server.register(
   "skip",
   description="Skip the currently playing track",
   usage="skip",
   fun(_) -> begin
-    log("Skip requested via server command")
-    radio.skip()
+    if fade_out_start() >= 0. then
+      # Mid-fade: a hard switch too (fade_out_skip above), never a crossfade
+      # that brings the faded track back up.
+      log("Skip requested via server command during a fade: hard switch")
+      fade_out_skip()
+    else
+      log("Skip requested via server command")
+      radio.skip()
+    end
     "OK"
+  end
+)
+
+# Fade out now (S7): ramp the music bus to silence over <seconds>, then skip,
+# as the FADE OUT NOW block above describes. BUSY while one runs; ERROR on a
+# length outside (0, 60].
+server.register(
+  "fade_out",
+  description="Fade the current track out over <seconds>, then skip it",
+  usage="fade_out <seconds>",
+  fun(arg) -> begin
+    d = float_of_string(default=0., string.trim(arg))
+    if d <= 0. or d > 60. then
+      "ERROR: seconds must be in (0, 60]"
+    elsif fade_out_start() >= 0. then
+      "BUSY"
+    else
+      gen = fade_out_gen()
+      fade_out_dur := d
+      fade_out_start := time()
+      log("Fade out requested via server command (#{d}s)")
+      thread.run(delay=d, fun () -> begin
+        if fade_out_gen() == gen then
+          # The gain stays at 0: the seam this skip causes resets it.
+          fade_out_skip()
+        end
+      end)
+      "OK"
+    end
   end
 )
 
@@ -3105,4 +3363,66 @@ server.register(
       "OK"
     end
   end
+)
+
+# LIVE MIC (S20). `mic_hold_end <id>` ends the hold on air, so the next track
+# starts: only the hold named, so a close that races the hold's own end can
+# never skip a song. `mic_hold_cancel <id>` takes a hold not yet on air out of
+# dj_queue, matched on the id in its URI (a pending request may not be resolved
+# yet, so its metadata is not there to read). One not in that list, still in
+# next.txt or already the next source, is remembered and on_meta skips it as it
+# airs (`DEFERRED`). A hold on air answers `ON_AIR` and is the
+# controller's to end. `mic_status` is what the controller polls while a mic is
+# armed or open.
+server.register(
+  "mic_hold_end",
+  description="End the live mic hold on air, if it is this one",
+  usage="mic_hold_end <hold-id>",
+  fun(arg) -> begin
+    hold = string.trim(arg)
+    if mic_hold_on_air() and mic_hold_id() == hold then
+      log("Live mic hold #{hold} ended via server command")
+      if fade_out_start() >= 0. then fade_out_skip() else radio.skip() end
+      "OK"
+    else
+      "NOT_ON_AIR"
+    end
+  end
+)
+
+server.register(
+  "mic_hold_cancel",
+  description="Take a live mic hold not yet on air out of dj_queue",
+  usage="mic_hold_cancel <hold-id>",
+  fun(arg) -> begin
+    hold = string.trim(arg)
+    q = dj_queue.queue()
+    matches = list.filter(fun(r) -> hold != "" and string.contains(substring="subwave_mic_id=\"#{hold}\"", request.uri(r)), q)
+    if hold == "" then
+      "NOT_FOUND"
+    elsif mic_hold_on_air() and mic_hold_id() == hold then
+      "ON_AIR"
+    elsif list.length(matches) == 0 then
+      kept = list.filter(fun (h) -> h != hold, mic_hold_cancelled())
+      mic_hold_cancelled := list.prefix(8, [hold, ...kept])
+      log("Live mic hold #{hold} not in dj_queue: it is skipped if it reaches air")
+      "DEFERRED"
+    else
+      list.iter(fun(r) -> dj_queue.remove(r), matches)
+      list.iter(fun(r) -> request.destroy(r), matches)
+      log("Live mic hold #{hold} taken out of dj_queue via server command")
+      "OK"
+    end
+  end
+)
+
+server.register(
+  "mic_status",
+  description="Live mic: whether it is built and which hold is on air",
+  usage="mic_status",
+  fun(_) -> json.stringify(compact=true, {
+    enabled = mic_enabled(),
+    holdOnAir = mic_hold_on_air(),
+    holdId = mic_hold_id()
+  })
 )
