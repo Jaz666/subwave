@@ -515,6 +515,47 @@ test('background Stem Beats waits for another encounter after generating a grid'
   }
 });
 
+test('Stem Beats pair planning chooses source-matched cues and bounded split-tempo windows', async () => {
+  const { planStemBeatsPair } = await import('../src/music/stem-beats-pair.js');
+  const outId = 'plan-stem-out', inId = 'plan-stem-in';
+  const sql = db.requireDb();
+  const putGrid = sql.prepare('INSERT INTO whole_track_beat_grids (track_id, revision, grid_json) VALUES (?, ?, ?)');
+  const putCues = sql.prepare('INSERT OR REPLACE INTO stem_beats_cues (track_id, grid_revision, cues_json) VALUES (?, ?, ?)');
+  const cue = { strength: 1, timingSource: 'fitted-grid', timingValidated: true };
+  const settings = await import('../src/settings.js');
+  const originalMode = settings.get().audio.wholeTrackBeatGrids;
+  await settings.update({ audio: { wholeTrackBeatGrids: true } });
+  try {
+    for (const id of [outId, inId]) {
+      db.upsertTrackMeta(id, file);
+      putGrid.run(id, 'current', JSON.stringify(playbackGrid));
+    }
+    putCues.run(outId, 'current', JSON.stringify({
+      outgoing: [{ ...cue, sourceSeconds: 90, phraseEndSeconds: 120, bpm: 120, reason: 'ending' }],
+      incoming: [],
+    }));
+    const incoming = (bpm: number, sourceSeconds: number) => JSON.stringify({
+      incoming: [{ ...cue, sourceSeconds, bpm, reason: 'opening' }], outgoing: [],
+    });
+    putCues.run(inId, 'stale', incoming(128, 24));
+    assert.equal(planStemBeatsPair(outId, inId).outcome, 'missing-cues');
+    putCues.run(inId, 'current', incoming(150, 24));
+    assert.equal(planStemBeatsPair(outId, inId).outcome, 'tempo-rejected');
+    putCues.run(inId, 'current', incoming(128, 0.5));
+    assert.equal(planStemBeatsPair(outId, inId).outcome, 'window-unavailable');
+    putCues.run(inId, 'current', incoming(128, 24));
+    const proposal = planStemBeatsPair(outId, inId);
+    assert.equal(proposal.outcome, 'ready');
+    if (proposal.outcome !== 'ready') throw new Error('missing Stem Beats proposal');
+    assert.equal(proposal.tempo.mode, 'split');
+    assert.equal(proposal.incoming.revision, 'current');
+    assert.deepEqual(proposal.outgoing.source, playbackGrid.source);
+    assert.ok(proposal.timing.clipFrames <= 120 * 44100);
+  } finally {
+    await settings.update({ audio: { wholeTrackBeatGrids: originalMode ?? false } });
+  }
+});
+
 test('station defaults to Legacy and persists an explicit Whole-track choice', async () => {
   const settings = await import('../src/settings.js');
   const { wholeBeatGridEnabled } = await import('../src/music/whole-beat-grid.js');

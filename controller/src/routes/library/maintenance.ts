@@ -28,6 +28,7 @@ import { validateBodyAsync } from '../../middleware/validate.js';
 import { manualTagSchema, originalYearSchema } from '../../schemas/library.js';
 import type { z } from 'zod';
 import { parseIntSafe, encodeCursor, decodeCursor } from './params.js';
+import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
 import { prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
 import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
 
@@ -116,6 +117,11 @@ router.post('/library/track/:id/stem-beats-cues', requireAdmin, async (req, res)
   } catch {
     return res.status(502).json({ outcome: 'failed', reason: 'Could not prepare Stem Beats cues.' });
   }
+});
+
+router.get('/library/track/:id/stem-beats-pair/:incomingId', requireAdmin, async (req, res) => {
+  await blocklist.load();
+  return res.json(planStemBeatsPair(String(req.params.id), String(req.params.incomingId)));
 });
 
 // `cursor` is an opaque base64 of `albumOffset:songIndexInAlbum`; nextCursor is

@@ -17,6 +17,7 @@ import * as subsonic from '../music/subsonic.js';
 import { flowSelectionFits } from '../music/sub-flow-selection.js';
 import { discardFlow, expectFlowPlayback, flowPlaybackUri, sweepFlowAudio, type FlowPlayback } from '../music/sub-flow-playback.js';
 import * as mix from '../music/mix.js';
+import { planStemBeatsPair } from '../music/stem-beats-pair.js';
 import { cachedWholeBeatGrid, prepareQueuedWholeBeatGrid, wholeBeatGridEnabled } from '../music/whole-beat-grid.js';
 import * as library from '../music/library.js';
 import * as lyricsSources from '../music/lyrics-sources.js';
@@ -2675,6 +2676,18 @@ class Queue {
           successor = this.upcoming[this.upcoming.indexOf(item) + 1] ?? null;
           if (successor && !successor.flow) {
             pairTiming = this.applyPairStamps(item, successor);
+            if (settings.get().transitions.newStyleStemBeats && item.track.id && successor.track.id
+              && !cappedExit && boundaryCueSec == null) {
+              try {
+                const proposal = planStemBeatsPair(item.track.id, successor.track.id);
+                if (proposal.outcome === 'ready') logEvent('stemBeats.pairPlanned', {
+                  outgoingId: item.track.id, incomingId: successor.track.id, mode: proposal.tempo.mode,
+                  clipSeconds: proposal.timing.clipFrames / proposal.timing.sampleRate,
+                });
+              } catch (err) {
+                this.log('warn', `Stem Beats pair planning failed: ${(err as Error).message}`);
+              }
+            }
             // Stem-blend seam (feature: stem-blend transitions): with the
             // pair known, try to upgrade this seam to a pre-rendered blend.
             // Cache-hit-only + deadline-raced inside; null → the plain

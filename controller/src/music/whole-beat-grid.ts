@@ -254,6 +254,19 @@ const stemBeatsCuesSchema = z.object({
   incoming: z.array(stemBeatsCueSchema).max(8),
   outgoing: z.array(stemBeatsCueSchema).max(8),
 });
+export function cachedStemBeatsCues(trackId: string) {
+  if (!wholeBeatGridEnabled() || !getDb()) return null;
+  const row = snapshot(trackId);
+  const grid = savedGridFor(row);
+  if (grid?.status !== 'ready' || !row?.revision || !row.hasCues) return null;
+  const saved = requireDb().prepare(
+    'SELECT cues_json FROM stem_beats_cues WHERE track_id = ? AND grid_revision = ? AND json_valid(cues_json)',
+  ).pluck().get(trackId, row.revision);
+  if (typeof saved !== 'string') return null;
+  const parsed = stemBeatsCuesSchema.safeParse(JSON.parse(saved));
+  return parsed.success ? { grid, revision: row.revision, cues: parsed.data } : null;
+}
+
 type StemBeatsCuePreparation =
   | { outcome: 'measured' | 'reused'; cues: z.infer<typeof stemBeatsCuesSchema> }
   | { outcome: 'missing' | 'unavailable' | 'conflict' | 'failed'; reason: string };
