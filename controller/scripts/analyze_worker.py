@@ -4583,10 +4583,20 @@ def whole_beat_grid_facet(librosa, req, name):
         if name == "beat_grid_source" or req.get("beat_grid_source") == source:
             return _ok({"beat_grid_source": source})
 
-        tracker = get_downbeat_tracker(whole_grid_opt_in=opt_in)
-        model = model_name_for_sha256(tracker.model_sha256) if tracker else None
-        if tracker is None or model is None:
-            return _unavailable("A supported Beat This model is unavailable")
+        if name == "stem_beats_cues":
+            grid = req.get("stem_beats_grid")
+            if not isinstance(grid, dict) or grid.get("source") != source:
+                return _failed("Stem Beats requires a source-matched whole-track grid")
+            duration_ms = grid.get("durationMs")
+            if type(duration_ms) is not int or not 0 < duration_ms <= 1_200_000:
+                return _failed("Stem Beats requires a recording of at most 20 minutes")
+            tracker = None
+            model = None
+        if name == "beat_grid":
+            tracker = get_downbeat_tracker(whole_grid_opt_in=opt_in)
+            model = model_name_for_sha256(tracker.model_sha256) if tracker else None
+            if tracker is None or model is None:
+                return _unavailable("A supported Beat This model is unavailable")
         import numpy as np
 
         decode_started = time.monotonic()
@@ -4602,6 +4612,14 @@ def whole_beat_grid_facet(librosa, req, name):
             return _failed("no decodable audio")
         if decoded_short_of(probe_audio_format(path).duration_ms, duration_ms):
             return _failed("the recording decoded short of its header duration")
+        if name == "stem_beats_cues":
+            from stem_beats_cues import cues_from_whole_grid
+
+            cues = cues_from_whole_grid(grid, source, audio, BT_SR)
+            if not owned and source != source_fingerprint(path, True):
+                return _failed("recording changed during cue fitting")
+            return _ok({"stem_beats_cues": cues})
+
         grid_started = time.monotonic()
         beats, downbeats, measured_device, fallback_reason = track_whole_grid(tracker, audio, librosa, device)
         grid_finished = time.monotonic()
@@ -4632,7 +4650,7 @@ def analyze_facet_request(librosa, req):
     Raises FacetRequestError for a malformed request. Fetch / source-open
     failures fail the request; window failures stay inside their facets."""
     requested = req.get("facets")
-    if requested in (["beat_grid"], ["beat_grid_source"]):
+    if requested in (["beat_grid"], ["beat_grid_source"], ["stem_beats_cues"]):
         name = requested[0]
         return {"facets": {name: whole_beat_grid_facet(librosa, req, name)}}
     facets = parse_facets(requested)
