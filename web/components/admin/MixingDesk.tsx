@@ -1,11 +1,14 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type WaveSurfer from 'wavesurfer.js';
 import { AudioLines, Disc3, Waves } from 'lucide-react';
 import { useStationFeed } from '../../hooks/useStationFeed';
-import { adminJson, useAdminQuery } from '../../lib/admin-query';
+import { adminJson, adminResponse, type AdminFetch, useAdminQuery } from '../../lib/admin-query';
 import { useAdminAuth } from '../../lib/adminAuth';
+import { createColorProbe, mix, readThemeRgb, watchTheme, type Rgb } from '../../lib/theme-rgb';
 import { MixingDeskStatusIcon } from './stems/MixingDeskStatusIcon';
+import styles from './MixingDesk.module.css';
 
 type Peaks = { durationSec: number; peaks: number[] };
 type DeskEvent = { airedAt: string; durationMs?: number; text?: string };
@@ -34,11 +37,12 @@ type DeskTrack = {
   subsonic_id?: string;
   duration?: number;
   startedAt?: string;
+  endedAt?: string;
   airsAt?: string;
   stemSeam?: boolean;
   stemBeats?: boolean;
 };
-type DeskSegment = { id: string; label: string; startAt: number; duration: number; color: string; progress?: number };
+type DeskSegment = { id: string; label: string; startAt: number; duration: number; color: Rgb };
 type EventMarker = { kind: 'speech' | 'jingle' | 'bed' | 'transition'; at: number; duration: number; label: string; estimated?: boolean };
 
 const HISTORY_SECONDS = 30;
@@ -63,23 +67,98 @@ function Waveform({ peaks, progress }: { peaks: number[]; progress?: number }) {
   </svg>;
 }
 
-function TrackWave({ id, adminFetch, enabled, progress }: {
+function TrackWave({ id, title, adminFetch, enabled, color, width, pxPerSec, visibleWidth, left, onError }: {
   id: string;
-  adminFetch: ReturnType<typeof useAdminAuth>['adminFetch'];
+  title: string;
+  adminFetch: AdminFetch;
   enabled: boolean;
-  progress?: number;
+  color: Rgb;
+  width: number;
+  pxPerSec: number;
+  visibleWidth: number;
+  left: number;
+  onError: () => void;
 }) {
-  const result = useAdminQuery<Peaks>({
-    key: ['mixing-desk', 'waveform', id], adminFetch, enabled, staleTime: 60_000,
-    request: (fetcher, signal) => adminJson(fetcher, `/now-playing/waveform-peaks?id=${encodeURIComponent(id)}`, undefined, signal),
-    toastOnError: false,
-  });
-  return <div className="h-11 w-full text-current">
-    {!enabled ? <div className="flex h-full items-center px-2 text-[10px] text-muted">Waveform loads when the station feed is ready.</div>
-      : result.data?.peaks?.length ? <Waveform peaks={result.data.peaks} progress={progress} />
-      : result.isPending ? <div className="h-full animate-pulse border-y border-dashed border-ink/20" aria-label="Loading waveform" />
-        : <div className="flex h-full items-center gap-2 border-y border-dashed border-ink/20 px-2 text-[11px] text-muted"><Waves size={14} /> Waveform unavailable</div>}
+  const segment = useRef<HTMLDivElement>(null);
+  const host = useRef<HTMLDivElement>(null);
+  const player = useRef<WaveSurfer | null>(null);
+  const options = useRef({ width, pxPerSec, color });
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+
+  useLayoutEffect(() => {
+    segment.current?.style.setProperty('width', `${Math.max(1, visibleWidth)}px`);
+    host.current?.style.setProperty('width', `${Math.max(1, width)}px`);
+  }, [visibleWidth, width]);
+
+  useLayoutEffect(() => {
+    options.current = { width, pxPerSec, color };
+    player.current?.setOptions({ width, minPxPerSec: pxPerSec, waveColor: cssRgb(color), progressColor: cssRgb(color) });
+  }, [color, pxPerSec, width]);
+
+  useEffect(() => {
+    if (!enabled || !host.current) return;
+    const abort = new AbortController();
+    let instance: WaveSurfer | null = null;
+    setLoading(true);
+    setFailed(false);
+    void (async () => {
+      try {
+        // admin-query-imperative: now-playing-waveform-peaks
+        const response = await adminResponse(adminFetch, `/now-playing/waveform-peaks?id=${encodeURIComponent(id)}`, { signal: abort.signal });
+        const waveform = await response.json() as Peaks;
+        if (abort.signal.aborted || !host.current) return;
+        const { default: WaveSurfer } = await import('wavesurfer.js');
+        if (abort.signal.aborted || !host.current) return;
+        const current = options.current;
+        instance = WaveSurfer.create({
+          container: host.current,
+          height: 44,
+          width: Math.max(1, current.width),
+          minPxPerSec: current.pxPerSec,
+          fillParent: false,
+          waveColor: cssRgb(current.color),
+          progressColor: cssRgb(current.color),
+          cursorWidth: 0,
+          barWidth: 3,
+          barGap: 2,
+          barRadius: 2,
+          interact: false,
+          hideScrollbar: true,
+          peaks: [Float32Array.from(waveform.peaks)],
+          duration: waveform.durationSec,
+        });
+        player.current = instance;
+        instance.on('redrawcomplete', () => {
+          instance?.getWrapper().querySelectorAll('canvas').forEach(canvas => { canvas.style.imageRendering = 'auto'; });
+        });
+        instance.on('ready', () => setLoading(false));
+      } catch {
+        if (!abort.signal.aborted) {
+          setLoading(false);
+          setFailed(true);
+          onError();
+        }
+      }
+    })();
+    return () => {
+      abort.abort();
+      if (player.current === instance) player.current = null;
+      instance?.destroy();
+    };
+  }, [adminFetch, enabled, id, onError]);
+
+  return <div ref={segment} className={styles.segment} role="img" aria-label={`Waveform for ${title}`} title={title}
+    style={{ left, width: Math.max(1, visibleWidth) }}>
+    <div ref={host} className="h-full" style={{ width: Math.max(1, width) }} />
+    {!enabled && <div className="absolute inset-0 flex items-center px-2 text-[10px] text-muted">Waveform loads when the station feed is ready.</div>}
+    {enabled && loading && <div className="absolute inset-0 animate-pulse border-y border-dashed border-ink/20" aria-label="Loading waveform" />}
+    {enabled && failed && <div className="absolute inset-0 flex items-center gap-2 border-y border-dashed border-ink/20 bg-[var(--bg)] px-2 text-[11px] text-muted"><Waves size={14} /> Waveform unavailable</div>}
   </div>;
+}
+
+function cssRgb([r, g, b]: Rgb) {
+  return `rgb(${r} ${g} ${b})`;
 }
 
 function label(track: DeskTrack | null | undefined) {
@@ -105,16 +184,36 @@ export default function MixingDesk() {
   const { nowPlaying, state, session, trackStartedAt, leadMs } = useStationFeed();
   const { adminFetch, hydrated, needsAuth } = useAdminAuth();
   const viewport = useRef<HTMLDivElement>(null);
+  const waveformTimeline = useRef<HTMLDivElement>(null);
+  const eventTimeline = useRef<HTMLDivElement>(null);
+  const stemsTimeline = useRef<HTMLDivElement>(null);
+  const playhead = useRef<HTMLDivElement>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [now, setNow] = useState(Date.now());
+  const [colors, setColors] = useState({ current: [217, 75, 42] as Rgb, next: [217, 75, 42] as Rgb });
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
   const [syncReady, setSyncReady] = useState(false);
   const [autoPreview, setAutoPreview] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [message, setMessage] = useState('');
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 200);
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    const probe = createColorProbe();
+    if (!probe) return;
+    const update = () => {
+      const theme = readThemeRgb(document.documentElement, probe);
+      const secondary = theme.accent.every((channel, index) => channel === theme.accent2[index])
+        ? mix(theme.accent, theme.ink, 0.35)
+        : theme.accent2;
+      setColors(previous => previous.current.every((channel, index) => channel === theme.accent[index])
+        && previous.next.every((channel, index) => channel === secondary[index])
+        ? previous : { current: theme.accent, next: secondary });
+    };
+    update();
+    return watchTheme(update);
   }, []);
   useEffect(() => {
     if (!viewport.current) return;
@@ -166,44 +265,81 @@ export default function MixingDesk() {
   const previewPair = useMemo(() => visibleTransition?.kind === 'stem-beats'
     ? { outgoingId: visibleTransition.outgoingId, incomingId: visibleTransition.incomingId }
     : null, [visibleTransition?.incomingId, visibleTransition?.kind, visibleTransition?.outgoingId]);
-  const pairKey = previewPair ? `${previewPair.outgoingId}/${previewPair.incomingId}` : null;
   const autoWindow = autoPreview && transitionStartAt != null && visibleTransition != null
     && now + syncOffsetMs >= transitionStartAt - 5_000
     && now + syncOffsetMs <= transitionStartAt + visibleTransition.clipSec * 1000;
   const showPreview = !!previewPair && (expanded || autoWindow);
   const clockMs = now + syncOffsetMs;
   const scale = viewportWidth > 0 ? viewportWidth / 60 : 1;
-  const center = viewportWidth / 2;
-  const xFor = (at: number) => center + ((at - clockMs) / 1000) * scale;
+  const sidePadding = viewportWidth / 2;
+  const liveCurrentStartAt = liveCurrent?.startedAt ? Date.parse(liveCurrent.startedAt) + leadMs : NaN;
+  const currentStartAt = trackStartedAt ?? (Number.isFinite(liveCurrentStartAt) ? liveCurrentStartAt : now);
+  const timelineOrigin = sidePadding + 15 * scale;
   const timelineStart = clockMs - HISTORY_SECONDS * 1000;
   const timelineEnd = clockMs + HISTORY_SECONDS * 1000;
 
+  const historySegments = useMemo(() => (state.history as DeskTrack[])
+    .filter(track => track.subsonic_id && track.startedAt)
+    .map((track, index) => {
+      const startedAt = Date.parse(track.startedAt!) + leadMs;
+      const endedAt = track.endedAt ? Date.parse(track.endedAt) + leadMs : NaN;
+      const duration = Math.max(0, Number(track.duration) || 0);
+      const playedSeconds = Number.isFinite(endedAt) && endedAt > startedAt
+        ? Math.min(duration || (endedAt - startedAt) / 1000, (endedAt - startedAt) / 1000)
+        : duration;
+      const startAt = Number.isFinite(endedAt) && playedSeconds > 0 ? endedAt - playedSeconds * 1000 : startedAt;
+      return { id: track.subsonic_id!, label: label(track), startAt, duration: playedSeconds,
+        color: index % 2 ? colors.next : colors.current };
+    })
+    .filter(segment => segment.duration > 0 && segment.startAt < currentStartAt
+      && segment.startAt + segment.duration * 1000 > currentStartAt - HISTORY_SECONDS * 1000)
+    .sort((a, b) => a.startAt - b.startAt), [colors.current, colors.next, currentStartAt, leadMs, state.history]);
+  const historySeconds = historySegments.reduce((total, segment) => total + segment.duration, 0);
+
   const segments = useMemo(() => {
-    const result: DeskSegment[] = [];
-    const history = (state.history as DeskTrack[]).filter(track => track.subsonic_id && track.startedAt);
-    history.forEach((track, index) => {
-      const startAt = Date.parse(track.startedAt!) + leadMs;
-      const seconds = Math.max(0, Number(track.duration) || 0);
-      if (Number.isFinite(startAt) && seconds > 0 && startAt + seconds * 1000 > timelineStart && startAt < timelineEnd) {
-        result.push({ id: track.subsonic_id!, label: label(track), startAt, duration: seconds,
-          color: index % 2 ? 'text-[var(--accent2)]' : 'text-[var(--accent)]' });
-      }
-    });
-    if (currentId && trackStartedAt != null && duration > 0) {
-      const startAt = trackStartedAt + nativeOffsetSec * 1000;
-      const seconds = Math.max(0, duration - nativeOffsetSec);
-      result.push({ id: currentId, label: label(current), startAt, duration: seconds,
-        color: activeTransition ? 'text-[var(--accent2)]' : 'text-[var(--accent)]',
-        progress: seconds > 0 ? Math.max(0, Math.min(1, (elapsed - nativeOffsetSec) / seconds)) : undefined });
+    const result: DeskSegment[] = [...historySegments];
+    if (currentId && duration > 0) {
+      const startAt = currentStartAt + nativeOffsetSec * 1000;
+      result.push({ id: currentId, label: label(current), startAt, duration: duration,
+        color: activeTransition ? colors.next : colors.current });
     }
     if (next?.subsonic_id && Number.isFinite(nextStart)) {
       const startAt = nextStart + (nextTransition ? nativeOffsetSec * 1000 : 0);
       const seconds = Math.max(0, Number(nextTransition?.incomingNativeDurationSec ?? next.duration) || 0);
       if (seconds > 0) result.push({ id: next.subsonic_id, label: label(next), startAt, duration: seconds,
-        color: 'text-[var(--accent2)]' });
+        color: colors.next });
     }
     return result;
-  }, [activeTransition, current, currentId, duration, elapsed, leadMs, nativeOffsetSec, next, nextStart, nextTransition, state.history, timelineEnd, timelineStart, trackStartedAt]);
+  }, [activeTransition, colors.current, colors.next, current, currentId, currentStartAt, duration, historySegments, nativeOffsetSec, next, nextStart, nextTransition]);
+  const currentBase = timelineOrigin + historySeconds * scale;
+  const futureEnd = Math.max(60, ...segments.map(segment => (segment.startAt - currentStartAt) / 1000 + segment.duration));
+  const timelineWidth = Math.max(viewportWidth, currentBase + futureEnd * scale + sidePadding);
+  const timelineX = (at: number) => currentBase + ((at - currentStartAt) / 1000) * scale;
+
+  useEffect(() => {
+    if (!viewportWidth) return;
+    let frame = 0;
+    const maxScroll = Math.max(0, timelineWidth - viewportWidth);
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let lastTransform = '';
+    const tick = () => {
+      const elapsedSeconds = currentStartAt ? Math.max(0, (Date.now() + syncOffsetMs - currentStartAt) / 1000) : 0;
+      const displayElapsed = reduceMotion.matches ? Math.floor(elapsedSeconds) : elapsedSeconds;
+      const snappedSeconds = Math.floor(displayElapsed / 30) * 30;
+      const scrollLeft = Math.min(sidePadding + (historySeconds + snappedSeconds) * scale, maxScroll);
+      const transform = `translate3d(${-scrollLeft}px, 0, 0)`;
+      if (transform !== lastTransform) {
+        waveformTimeline.current?.style.setProperty('transform', transform);
+        eventTimeline.current?.style.setProperty('transform', transform);
+        stemsTimeline.current?.style.setProperty('transform', transform);
+        lastTransform = transform;
+      }
+      playhead.current?.style.setProperty('left', `${25 + (displayElapsed - snappedSeconds) / 30 * 50}%`);
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [currentStartAt, historySeconds, scale, sidePadding, syncOffsetMs, timelineWidth, viewportWidth]);
 
   const markers = useMemo(() => {
     const result: EventMarker[] = [];
@@ -240,11 +376,12 @@ export default function MixingDesk() {
   const transitionLabel = activeTransition ? `${transitionName(activeTransition)} transition is playing`
     : nextTransition ? `${transitionName(nextTransition)} transition armed for this pair`
       : next ? 'Normal transition' : 'Waiting for the next track';
-  const markerLeft = transitionStartAt == null ? null : xFor(transitionStartAt);
+  const markerLeft = transitionStartAt == null ? null : timelineX(transitionStartAt);
   const markerWidth = visibleTransition ? Math.max(2, visibleTransition.clipSec * scale) : 2;
   const cueLabel = visibleTransition
     ? `${formatCueTime(visibleTransition.outgoingCueSec)} out → ${formatCueTime(visibleTransition.incomingCueSec)} in`
     : undefined;
+  const onWaveError = useMemo(() => () => setMessage('Could not load one of the current queue recordings.'), []);
 
   return <section className="min-w-0 space-y-2" aria-label="Mixing Desk">
     <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px]" aria-label="Timeline legend">
@@ -259,43 +396,40 @@ export default function MixingDesk() {
       </span>
     </div>
 
-    <div className="relative h-4 overflow-hidden border-y border-ink/20" role="img" aria-label="Speech, jingle, bed, and transition timeline">
-      {[-30, -15, 0, 15, 30].map(seconds => <span key={seconds}
-        className="absolute top-0 z-[1] -translate-x-1/2 bg-[var(--card-bg)] px-0.5 text-[8px] leading-3 text-muted"
-        style={{ left: center + seconds * scale }}>{seconds === 0 ? 'Now' : `${seconds > 0 ? '+' : ''}${seconds}s`}</span>)}
-      {markers.map((marker, index) => {
-        const markerColor = marker.kind === 'speech' ? 'var(--accent)' : marker.kind === 'jingle' ? 'var(--accent2)' : marker.kind === 'bed' ? 'var(--ink-faint)' : 'var(--ink)';
-        return <span key={`${marker.kind}-${marker.at}-${index}`} title={`${marker.estimated ? 'Estimated ' : ''}${marker.label}`}
-          className={`absolute inset-y-0 rounded-sm ${marker.estimated ? 'border-x border-dashed' : ''}`}
-          style={{ left: xFor(marker.at), width: Math.max(2, marker.duration / 1000 * scale), backgroundColor: marker.estimated ? 'transparent' : markerColor, borderColor: marker.estimated ? markerColor : undefined }} />;
-      })}
-      {[-30, -15, 0, 15, 30].map(seconds => <span key={seconds} className="absolute inset-y-0 w-px bg-ink/10" style={{ left: center + seconds * scale }} />)}
+    <div className={styles.eventsViewport} role="img" aria-label="Speech, jingle, bed, and transition timeline">
+      <div ref={eventTimeline} className={styles.eventsTimeline} style={{ width: timelineWidth }}>
+        <div className={styles.eventLane}>
+          {markers.map((marker, index) => {
+            const markerColor = marker.kind === 'speech' ? cssRgb(colors.current) : marker.kind === 'jingle' ? cssRgb(colors.next) : marker.kind === 'bed' ? 'var(--ink-faint)' : 'var(--ink)';
+            if (marker.kind === 'transition') return <div key={`${marker.kind}-${marker.at}-${index}`}
+              className={`${styles.transitionMarker} ${marker.estimated ? '' : styles.observedTransitionMarker}`}
+              style={{ left: timelineX(marker.at) }} title={marker.label}>
+              <span className={styles.transitionLabel}>{marker.label}{marker.estimated ? ' · est.' : ''}</span>
+            </div>;
+            return <span key={`${marker.kind}-${marker.at}-${index}`} title={`${marker.estimated ? 'Estimated ' : ''}${marker.label}`}
+              className={`${styles.eventMarker} ${marker.estimated ? styles.estimatedSpeechMarker : ''}`}
+              style={{ left: timelineX(marker.at), width: Math.max(2, marker.duration / 1000 * scale), backgroundColor: marker.estimated ? undefined : markerColor, borderColor: marker.estimated ? markerColor : undefined }} />;
+          })}
+        </div>
+      </div>
     </div>
 
-    <div ref={viewport} className="relative h-[58px] overflow-hidden border-y border-ink/20" aria-label="Scrolling recent, current, and next track waveforms">
-      {segments.map((segment, index) => {
-        const left = xFor(segment.startAt);
-        const width = Math.max(2, segment.duration * scale);
-        if (left + width < 0 || left > viewportWidth) return null;
-        return <div key={`${segment.id}-${index}`} className={`absolute top-[7px] h-11 overflow-hidden ${segment.color}`}
-          style={{ left, width }} title={segment.label}>
-          <TrackWave id={segment.id} adminFetch={adminFetch} enabled={ready} progress={segment.progress} />
-        </div>;
-      })}
-      {markerLeft != null && markerLeft + markerWidth >= 0 && markerLeft <= viewportWidth && <div className="absolute inset-y-0 z-10" style={{ left: markerLeft }}>
-        <span className="absolute inset-y-0 w-px bg-ink" title={transitionLabel} />
-        <span className="absolute top-0 whitespace-nowrap bg-[var(--card-bg)] px-1 text-[9px] text-ink">{transitionLabel}</span>
-      </div>}
-      <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-ink" style={{ left: center }} aria-hidden="true" />
+    <div ref={viewport} className={styles.viewport} aria-label="Scrolling recent, current, and next track waveforms">
+      <div ref={waveformTimeline} className={styles.timeline} style={{ width: timelineWidth }}>
+        {segments.map(segment => <TrackWave key={`${segment.id}-${segment.startAt}`} id={segment.id} title={segment.label} adminFetch={adminFetch} enabled={ready}
+          color={segment.color} width={segment.duration * scale} visibleWidth={segment.duration * scale}
+          pxPerSec={scale} left={timelineX(segment.startAt)} onError={onWaveError} />)}
+      </div>
+      <div ref={playhead} className={styles.playhead} aria-hidden="true" />
     </div>
 
-    <div className="relative h-6 overflow-hidden border-y border-ink/20" role="img" aria-label="Stem transition timeline">
-      {markerLeft != null && visibleTransition && <div className="absolute inset-y-1 flex items-center overflow-hidden rounded-sm text-[9px] font-semibold text-ink"
-        style={{ left: markerLeft, width: markerWidth, backgroundColor: 'color-mix(in srgb, var(--accent2) 35%, transparent)' }}
-        title={`${transitionName(visibleTransition)} · ${visibleTransition.clipSec.toFixed(1)} seconds · ${cueLabel}`}>
-        <span className="truncate px-1">{transitionName(visibleTransition)}</span>
-      </div>}
-      <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-ink" style={{ left: center }} aria-hidden="true" />
+    <div className={styles.eventsViewport} role="img" aria-label="Stem transition timeline" style={{ height: 20 }}>
+      <div ref={stemsTimeline} className={styles.eventsTimeline} style={{ width: timelineWidth }}>
+        {markerLeft != null && visibleTransition && <div className={styles.stemMarker} style={{ left: markerLeft, width: markerWidth }}
+          title={`${transitionName(visibleTransition)} · ${visibleTransition.clipSec.toFixed(1)} seconds · ${cueLabel}`}>
+          <span>{transitionName(visibleTransition)}</span>
+        </div>}
+      </div>
       {!visibleTransition && <span className="absolute left-2 top-1 text-[10px] text-muted">No stem transition armed for this pair</span>}
     </div>
 
