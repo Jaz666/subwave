@@ -814,6 +814,8 @@ class AnalyzeRequest(BaseModel):
     whole_beat_grid_opt_in: bool = False
     stem_beats_grid: dict[str, Any] | None = None
     stem_beats_window: dict[str, Any] | None = None
+    # Explicit admin audition from already extracted Stem Beats windows.
+    stem_beats_audition: dict[str, Any] | None = None
     # Facet requests only: a tail measured without the vocal/stems facets also
     # carries the outro's vocal ranges (Demucs on the tail window only).
     tail_vocals: bool = False

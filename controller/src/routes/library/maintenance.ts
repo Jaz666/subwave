@@ -1,5 +1,7 @@
 import express from 'express';
 import path from 'node:path';
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { requireAdmin } from '../../middleware/auth.js';
 import * as library from '../../music/library.js';
 import * as blocklist from '../../music/blocklist.js';
@@ -29,6 +31,7 @@ import { manualTagSchema, originalYearSchema } from '../../schemas/library.js';
 import type { z } from 'zod';
 import { parseIntSafe, encodeCursor, decodeCursor } from './params.js';
 import { withStemBeatsWindows } from '../../music/stem-beats-extraction.js';
+import { requestStemBeatsAudition } from '../../music/analyzer.js';
 import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
 import { prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
 import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
@@ -141,6 +144,31 @@ router.post('/library/track/:id/stem-beats-pair/:incomingId/extract', requireAdm
     return res.json(result);
   } catch (error) {
     return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+  }
+});
+
+router.post('/library/track/:id/stem-beats-pair/:incomingId/audition', requireAdmin, async (req, res) => {
+  await blocklist.load();
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    await withStemBeatsWindows(plan, Date.now() + 240_000, async ({ outgoing, incoming }) => {
+      const destination = path.join(path.dirname(outgoing.directory), 'audition.wav');
+      const answer = await requestStemBeatsAudition({
+        timing: plan.timing,
+        outgoing, incoming, output: destination,
+      });
+      const clip = answer?.data?.stem_beats_audition as { path?: unknown; clip_sec?: unknown } | undefined;
+      if (answer?.status !== 'ok' || clip?.path !== destination || typeof clip.clip_sec !== 'number') {
+        throw new Error(answer?.reason ?? 'Stem Beats audition render failed.');
+      }
+      res.type('audio/wav');
+      res.setHeader('Cache-Control', 'no-store');
+      await pipeline(createReadStream(destination), res);
+    });
+  } catch (error) {
+    if (!res.headersSent) return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+    res.destroy(error as Error);
   }
 });
 

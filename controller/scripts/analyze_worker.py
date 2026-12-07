@@ -4709,11 +4709,21 @@ def stem_beats_window_facet(librosa, req):
         _remove_owned_download(owned, path)
 
 
+def stem_beats_audition_facet(req):
+    try:
+        from stem_beats_audition import render
+        return _ok({"stem_beats_audition": render(req.get("stem_beats_audition") or {})})
+    except Exception as exc:  # noqa: BLE001 — audition errors do not stop analysis
+        return _failed(exc)
+
+
 def analyze_facet_request(librosa, req):
     """The worker's facet entry point: parse, open the source, compute, close.
     Raises FacetRequestError for a malformed request. Fetch / source-open
     failures fail the request; window failures stay inside their facets."""
     requested = req.get("facets")
+    if requested == ["stem_beats_audition"]:
+        return {"facets": {"stem_beats_audition": stem_beats_audition_facet(req)}}
     if requested == ["stem_beats_window"]:
         return {"facets": {"stem_beats_window": stem_beats_window_facet(librosa, req)}}
     if requested in (["beat_grid"], ["beat_grid_source"], ["stem_beats_cues"]):
