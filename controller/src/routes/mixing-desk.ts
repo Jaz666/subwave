@@ -47,6 +47,7 @@ function transitionTimingFor(id: string) {
     return {
       phase,
       kind: blend.kind ?? 'stem-blend',
+      mode: blend.mode ?? 'legacy',
       outgoingId: outgoing.track.id,
       incomingId,
       clipSec,
@@ -192,6 +193,24 @@ async function stemBeatsPreviewFile(outgoingId: string, incomingId: string, role
   } catch { return null; }
 }
 
+async function stemBlendPreviewFile(outgoingId: string, incomingId: string, role: PreviewRole, stem: PreviewStem) {
+  const pair = [
+    { outgoing: queue.current, incoming: queue.upcoming[0] },
+    { outgoing: queue.history[0], incoming: queue.current },
+  ].find(({ outgoing, incoming }) => outgoing?.track?.id === outgoingId && incoming?.track?.id === incomingId
+    && incoming?.stemSeam === true && outgoing.stemBlend?.kind !== 'stem-beats'
+    && (outgoing.stemBlend?.incomingTrackId ?? outgoing.stemBlend?.preview?.incomingTrackId) === incomingId);
+  if (!pair?.outgoing?.stemBlend || !pair.incoming?.stemSeam) return null;
+  const id = role === 'outgoing' ? outgoingId : incomingId;
+  const window = role === 'outgoing' ? 'tail' : 'head';
+  if (!await stemCache.hasWindow(id, window)) return null;
+  const file = stemCache.stemPath(id, window, stem);
+  try {
+    const info = await lstat(file);
+    return !info.isSymbolicLink() && info.isFile() && info.size > 0 && info.size <= 64 * 1024 * 1024 ? file : null;
+  } catch { return null; }
+}
+
 async function decodeStemPreviewPeaks(file: string, signal: AbortSignal): Promise<Peaks> {
   const decoder = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-map', '0:a:0', '-vn',
     '-ac', '2', '-ar', String(RATE), '-f', 's16le', 'pipe:1'], { signal });
@@ -306,6 +325,42 @@ router.get('/now-playing/stem-beats-preview-peaks', requireAdmin, async (req, re
     if (!controller.signal.aborted) res.set('Cache-Control', 'no-store').json(peaks);
   } catch {
     if (!controller.signal.aborted) res.status(503).json({ error: 'Could not prepare the stem waveform.' });
+  }
+});
+
+router.get('/now-playing/stem-blend-preview', requireAdmin, async (req, res) => {
+  const outgoingId = typeof req.query.outgoingId === 'string' ? req.query.outgoingId : '';
+  const incomingId = typeof req.query.incomingId === 'string' ? req.query.incomingId : '';
+  const role = req.query.role;
+  const stem = typeof req.query.stem === 'string' ? req.query.stem : '';
+  if (!outgoingId || !incomingId || (role !== 'outgoing' && role !== 'incoming')
+      || !['drums', 'bass', 'other', 'vocals'].includes(stem)) {
+    return res.status(400).json({ error: 'Choose a track pair, stem, and transition side.' });
+  }
+  const file = await stemBlendPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
+  if (!file) return res.status(404).json({ error: 'The source stem is no longer available for this blend.' });
+  res.set({ 'Cache-Control': 'no-store', 'Content-Type': 'audio/flac' });
+  await pipeline(createReadStream(file), res).catch(() => { if (!res.destroyed) res.destroy(); });
+});
+
+router.get('/now-playing/stem-blend-preview-peaks', requireAdmin, async (req, res) => {
+  const outgoingId = typeof req.query.outgoingId === 'string' ? req.query.outgoingId : '';
+  const incomingId = typeof req.query.incomingId === 'string' ? req.query.incomingId : '';
+  const role = req.query.role;
+  const stem = typeof req.query.stem === 'string' ? req.query.stem : '';
+  if (!outgoingId || !incomingId || (role !== 'outgoing' && role !== 'incoming')
+      || !['drums', 'bass', 'other', 'vocals'].includes(stem)) {
+    return res.status(400).json({ error: 'Choose a track pair, stem, and transition side.' });
+  }
+  const file = await stemBlendPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
+  if (!file) return res.status(404).json({ error: 'The source stem is no longer available for this blend.' });
+  const controller = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+  try {
+    const peaks = await loadStemPreviewPeaks(file, controller.signal);
+    if (!controller.signal.aborted) res.set('Cache-Control', 'no-store').json(peaks);
+  } catch {
+    if (!controller.signal.aborted) res.status(503).json({ error: 'Could not prepare the blend stem waveform.' });
   }
 });
 

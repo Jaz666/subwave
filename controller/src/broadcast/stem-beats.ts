@@ -22,19 +22,37 @@ export async function maybeRenderStemBeats(
   outgoing: StemBeatsTrack,
   incoming: StemBeatsTrack,
   remainingSec: number | null,
+  log?: (kind: 'mix' | 'warn', message: string) => void,
 ): Promise<{ clipPath: string; clipSec: number; outCueSec: number; inCueSec: number; preview: StemBeatsPreview } | null> {
   const s = settings.get();
   if (!stemBeatsEnabled()
       || s.transitions.pairDrain === false || !settings.getEffectivePersona()?.djMode
       || !outgoing.id || !incoming.id || remainingSec == null || bulkPassRunning()) return null;
+  const pairLabel = `${outgoing.title || outgoing.id} → ${incoming.title || incoming.id}`;
   if (renderStandsDown({
     separating: separationInFlight(), backend: analyzer.backendLabel(),
     concurrency: config.analyzer.concurrency, sidecarConcurrency: analyzer.sidecarConcurrency(),
-  })) return null;
+  })) {
+    log?.('warn', `Stem Beats fallback: analyzer is busy for ${pairLabel}`);
+    return null;
+  }
   const budgetMs = Math.min(240_000, Math.floor((remainingSec - HARD_DEADLINE_SEC - 5) * 1000));
-  if (budgetMs < 20_000) return null;
+  if (budgetMs < 20_000) {
+    log?.('warn', `Stem Beats fallback: not enough time to render ${pairLabel}`);
+    return null;
+  }
   const plan = planStemBeatsPair(outgoing.id, incoming.id);
-  if (plan.outcome !== 'ready') return null;
+  if (plan.outcome !== 'ready') {
+    const reason = {
+      'missing-cues': 'one or both tracks have no prepared cues',
+      'no-cues': 'the prepared cues do not cover this direction',
+      'tempo-rejected': 'the cue tempos are incompatible',
+      'window-unavailable': 'no usable phrase windows fit this pair',
+      unavailable: 'the pair is unavailable',
+    }[plan.outcome];
+    log?.('mix', `Stem Beats fallback: ${reason} for ${pairLabel}`);
+    return null;
+  }
 
   const outGainDb = typeof outgoing.gainDb === 'number' ? outgoing.gainDb : (await loudness.resolveGainDb(outgoing) ?? 0);
   const inGainDb = await loudness.resolveGainDb(incoming) ?? 0;
@@ -44,7 +62,12 @@ export async function maybeRenderStemBeats(
   const finalPath = path.join(transitions, name);
   const stagedPath = `${finalPath}.tmp`;
   const deadlineMs = Date.now() + budgetMs;
-  if (!claimAnalyzerJob('pick-time-stems')) return null;
+  if (!claimAnalyzerJob('pick-time-stems')) {
+    log?.('warn', `Stem Beats fallback: analyzer slot unavailable for ${pairLabel}`);
+    return null;
+  }
+  const started = performance.now();
+  log?.('mix', `Stem Beats: extracting and rendering ${pairLabel}`);
   try {
     const result = await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing: outWindow, incoming: inWindow }) => {
       const timeoutMs = Math.max(1, Math.min(120_000, deadlineMs - Date.now()));
@@ -81,10 +104,12 @@ export async function maybeRenderStemBeats(
         },
       };
     }, { retainOnSuccess: true });
+    log?.('mix', `Stem Beats render ready: ${pairLabel} (${result.clipSec.toFixed(1)}s; ${((performance.now() - started) / 1000).toFixed(1)}s prep)`);
     return result;
-  } catch {
+  } catch (error) {
     await rm(stagedPath, { force: true }).catch(() => {});
     await rm(finalPath, { force: true }).catch(() => {});
+    log?.('warn', `Stem Beats fallback: render failed for ${pairLabel}: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   } finally {
     releaseAnalyzerJob('pick-time-stems');

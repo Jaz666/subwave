@@ -138,7 +138,7 @@ import * as fadePolicy from './fade-policy.js';
 import * as stemBlend from './stem-blend.js';
 import { gridTransitionPolicy } from './grid-transition-policy.js';
 import * as stemBeats from './stem-beats.js';
-import { stemBeatsEnabled } from './regular-stem-mode.js';
+import { regularStemWorkingMode, stemBeatsEnabled } from './regular-stem-mode.js';
 import * as pickStems from './pick-stems.js';
 import type {
   DjLogEntry,
@@ -2715,7 +2715,8 @@ class Queue {
               const canRenderStemBeats = !cappedExit && boundaryCueSec == null
                 && trim.cueOutSec == null && inTrim.cueInSec == null;
               const beats = canRenderStemBeats
-                ? await this._renderStemBeats(item.track, successor.track, remainingSec)
+                ? await this._renderStemBeats(item.track, successor.track, remainingSec,
+                  (kind, message) => this.log(kind, message))
                 : null;
               // Stem Beats is the first New Style attempt; Regular Stem Blend
               // keeps its own eligibility and runs independently on a miss.
@@ -2751,7 +2752,9 @@ class Queue {
                 delete item.track.loop;
                 delete item.track.loopBar;
                 item.track.crossSec = stemBlend.CLIP_SEAM_CROSS_SEC;
-                item.stemBlend = { ...blend, kind: beats ? 'stem-beats' : 'stem-blend', incomingTrackId: successor.track.id, originalExit: originalExit ? Object.fromEntries(
+                item.stemBlend = { ...blend, kind: beats ? 'stem-beats' : 'stem-blend',
+                  mode: regularStemWorkingMode() ? 'new-style' : 'legacy',
+                  incomingTrackId: successor.track.id, originalExit: originalExit ? Object.fromEntries(
                   STEM_BLEND_EXIT_KEYS.filter(key => key in originalExit)
                     .map(key => [key, originalExit[key]]),
                 ) : undefined };
@@ -7178,7 +7181,7 @@ class Queue {
       cancelAnalyzerJobWait('pick-time-grid');
       return;
     }
-    await prepareQueuedWholeBeatGrid(tracks);
+    await prepareQueuedWholeBeatGrid(tracks, (kind, message) => this.log(kind, message));
   }
 
   // Poll now-playing.json every 1.5s and dispatch track changes. Each tick also

@@ -15,6 +15,7 @@ type DeskEvent = { airedAt: string; durationMs?: number; text?: string };
 type DeskTransition = {
   phase: 'upcoming' | 'active';
   kind: 'stem-beats' | 'stem-blend';
+  mode: 'legacy' | 'new-style';
   outgoingId: string;
   incomingId: string;
   clipSec: number;
@@ -177,7 +178,9 @@ function formatCueTime(seconds: number) {
 }
 
 function transitionName(transition: DeskTransition | null | undefined) {
-  return transition?.kind === 'stem-beats' ? 'Stem Beats' : transition?.kind === 'stem-blend' ? 'Stem Blend' : 'Track change';
+  if (transition?.kind === 'stem-beats') return 'Stem Beats';
+  if (transition?.kind === 'stem-blend') return transition.mode === 'new-style' ? 'New Style Stem Blend' : 'Legacy Stem Blend';
+  return 'Track change';
 }
 
 export default function MixingDesk() {
@@ -262,7 +265,7 @@ export default function MixingDesk() {
   const visibleTransition = activeTransition ?? nextTransition;
   const transitionStartAt = activeTransition ? trackStartedAt : Number.isFinite(nextStart) ? nextStart : null;
   const nativeOffsetSec = visibleTransition ? Math.max(0, visibleTransition.clipSec - visibleTransition.leadSec) : 0;
-  const previewPair = useMemo(() => visibleTransition?.kind === 'stem-beats'
+  const previewPair = useMemo(() => visibleTransition
     ? { outgoingId: visibleTransition.outgoingId, incomingId: visibleTransition.incomingId }
     : null, [visibleTransition?.incomingId, visibleTransition?.kind, visibleTransition?.outgoingId]);
   const autoWindow = autoPreview && transitionStartAt != null && visibleTransition != null
@@ -454,7 +457,7 @@ export default function MixingDesk() {
           <button type="button" onClick={() => setSyncOffsetMs(0)} disabled={syncOffsetMs === 0}
             className="h-7 border border-ink/25 px-2 text-ink disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink">Reset</button>
         </div>
-        <button type="button" aria-pressed={autoPreview} title="Automatically expand the Stem Beats preview during the transition"
+        <button type="button" aria-pressed={autoPreview} title="Automatically expand the stem preview during the transition"
           onClick={() => setAutoPreview(value => !value)} className={`min-h-7 px-2 font-semibold ${autoPreview ? 'text-[var(--accent)]' : 'text-muted'} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink`}>Auto</button>
         {previewPair && <button type="button" aria-expanded={showPreview} onClick={() => {
           if (showPreview) { setExpanded(false); if (autoWindow) setAutoPreview(false); }
@@ -463,7 +466,10 @@ export default function MixingDesk() {
       </div>
     </div>
     {cueLabel && <p className="text-[10px] text-muted">{transitionName(visibleTransition)} · {cueLabel} · {visibleTransition?.clipSec.toFixed(1)}s</p>}
-    {previewPair && <StemBeatsPreviewPanel pair={previewPair} adminFetch={adminFetch} open={showPreview} onError={setMessage} />}
+    {previewPair && visibleTransition?.kind === 'stem-beats'
+      && <StemBeatsPreviewPanel pair={previewPair} adminFetch={adminFetch} open={showPreview} onError={setMessage} />}
+    {previewPair && visibleTransition?.kind === 'stem-blend'
+      && <StemBlendPreviewPanel pair={previewPair} adminFetch={adminFetch} open={showPreview} onError={setMessage} />}
     {message && <p role="status" className="text-xs text-muted">{message}</p>}
   </section>;
 }
@@ -471,6 +477,87 @@ export default function MixingDesk() {
 function stemPreviewUrl(pair: { outgoingId: string; incomingId: string }, role: 'outgoing' | 'incoming', stem: 'drums' | 'bass' | 'other' | 'vocals', peaks = false) {
   const query = new URLSearchParams({ outgoingId: pair.outgoingId, incomingId: pair.incomingId, role, stem });
   return `/now-playing/stem-beats-preview${peaks ? '-peaks' : ''}?${query}`;
+}
+
+function stemBlendPreviewUrl(pair: { outgoingId: string; incomingId: string }, role: 'outgoing' | 'incoming', stem: 'drums' | 'bass' | 'other' | 'vocals', peaks = false) {
+  const query = new URLSearchParams({ outgoingId: pair.outgoingId, incomingId: pair.incomingId, role, stem });
+  return `/now-playing/stem-blend-preview${peaks ? '-peaks' : ''}?${query}`;
+}
+
+function StemBlendPreviewPanel({ pair, adminFetch, open, onError }: {
+  pair: { outgoingId: string; incomingId: string };
+  adminFetch: ReturnType<typeof useAdminAuth>['adminFetch'];
+  open: boolean;
+  onError: (message: string) => void;
+}) {
+  const [peaks, setPeaks] = useState<Record<string, Peaks>>({});
+  const [audio, setAudio] = useState<{ key: string; url: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => () => { if (audio?.url) URL.revokeObjectURL(audio.url); }, [audio?.url]);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setPeaks({}); setAudio(null); setLoading(true); setError(null);
+    void (async () => {
+      try {
+        for (const role of ['outgoing', 'incoming'] as const) {
+          for (const stem of ['drums', 'bass', 'other', 'vocals'] as const) {
+            const key = `${role}-${stem}`;
+            const response = await adminFetch(stemBlendPreviewUrl(pair, role, stem, true), { signal: controller.signal });
+            if (!response.ok) throw new Error('The cached blend stems are unavailable for this pair.');
+            const value = await response.json() as Peaks;
+            if (!controller.signal.aborted) setPeaks(current => ({ ...current, [key]: value }));
+          }
+        }
+      } catch (cause) {
+        if (!controller.signal.aborted) {
+          const message = cause instanceof Error ? cause.message : 'Blend stem waveforms are unavailable.';
+          setError(message); onError(message);
+        }
+      } finally { if (!controller.signal.aborted) setLoading(false); }
+    })();
+    return () => controller.abort();
+  }, [adminFetch, onError, open, pair]);
+
+  async function loadAudio(role: 'outgoing' | 'incoming', stem: 'drums' | 'bass' | 'other' | 'vocals') {
+    const key = `${role}-${stem}`;
+    try {
+      const response = await adminFetch(stemBlendPreviewUrl(pair, role, stem));
+      if (!response.ok) throw new Error('The cached blend stem is no longer available.');
+      const url = URL.createObjectURL(await response.blob());
+      setAudio({ key, url }); setError(null);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : 'Blend stem audio is unavailable.';
+      setError(message); onError(message);
+    }
+  }
+
+  return <div className="border-t border-ink/20 pt-2">
+    <p className="text-[10px] text-muted">Cached Legacy or New Style source stems · outgoing tail and incoming head. Waveforms show source audio, not live mix levels.</p>
+    {loading && <p role="status" className="mt-2 text-[10px] text-muted">Loading blend stem waveforms…</p>}
+    {error && <p role="alert" className="mt-2 text-[10px] text-muted">{error}</p>}
+    <div className="mt-2 grid gap-x-5 sm:grid-cols-2">
+      {(['outgoing', 'incoming'] as const).map(role => <div key={role}>
+        <h4 className="mb-1 text-[9px] font-bold tracking-[0.16em] text-muted uppercase">{role}</h4>
+        {(['drums', 'bass', 'other', 'vocals'] as const).map(stem => {
+          const key = `${role}-${stem}`; const waveform = peaks[key];
+          return <div key={key} className="border-t border-ink/10 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] capitalize text-ink">{stem}</span>
+              <button type="button" onClick={() => void loadAudio(role, stem)}
+                className="shrink-0 text-[9px] font-semibold text-ink underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink">
+                {audio?.key === key ? 'Reload audio' : 'Load audio'}
+              </button>
+            </div>
+            {waveform ? <div className="h-7 text-[var(--accent)]"><Waveform peaks={waveform.peaks} /></div>
+              : <div className="h-7 border-y border-dashed border-ink/15" />}
+            {audio?.key === key && <audio className="mt-1 h-8 w-full" controls preload="none" src={audio.url} aria-label={`Preview ${role} ${stem}`} />}
+          </div>;
+        })}
+      </div>)}
+    </div>
+  </div>;
 }
 
 function StemBeatsPreviewPanel({ pair, adminFetch, open, onError }: {

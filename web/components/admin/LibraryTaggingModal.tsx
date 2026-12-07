@@ -42,7 +42,7 @@ interface Props {
   llmLabel: string | null;
   embedLabel: string | null;
   // When set, the modal opens straight to the matching tab/selection.
-  intent: 'reembed' | 'beat-grids' | 'maintenance' | null;
+  intent: 'reembed' | 'beat-grids' | 'stem-beats' | 'maintenance' | null;
   onStart: (steps?: TagSteps) => void;
   onReconcile: () => void;
   onRescan: (opts: RescanOpts) => void;
@@ -55,12 +55,12 @@ const TABS: { key: Tab; label: string }[] = [
   { key: 'rescan', label: 'Re-scan' },
 ];
 
-function BeatGridDialogControls({ onDone, analysisOff, busy, fixedRefresh }: {
-  onDone: () => void; analysisOff: boolean; busy: boolean; fixedRefresh?: boolean;
+function BeatGridDialogControls({ onDone, analysisOff, busy, fixedRefresh, initialCuesOnly }: {
+  onDone: () => void; analysisOff: boolean; busy: boolean; fixedRefresh?: boolean; initialCuesOnly?: boolean;
 }) {
   const { adminFetch, ready } = useLibrary();
   return <BeatGridAdvanced adminFetch={adminFetch} ready={ready} onDone={onDone} analysisOff={analysisOff} busy={busy}
-    fixedRefresh={fixedRefresh} />;
+    fixedRefresh={fixedRefresh} initialCuesOnly={initialCuesOnly} />;
 }
 
 export default function LibraryTaggingModal(p: Props) {
@@ -203,11 +203,23 @@ export default function LibraryTaggingModal(p: Props) {
         fixedRefresh={refresh} />
     </details>
   );
+  const stemBeatsOptions = (refresh: boolean) => (
+    <details key={refresh ? 'rescan-stem-beats' : 'run-stem-beats'} className="border-t border-dashed border-separator-strong pt-3">
+      <summary className="cursor-pointer text-[11px] font-bold text-ink">Advanced · Stem Beats</summary>
+      <p className="mt-2 text-[11px] text-muted">
+        {refresh ? 'Re-fit Stem Beats cues for tracks with current whole-track grids.' : 'Prepare missing Stem Beats cues from current whole-track grids.'}
+        {' '}This does not re-measure Beat This grids and uses the same cancellable Library job.
+      </p>
+      <BeatGridDialogControls onDone={() => p.onOpenChange(false)} analysisOff={p.analysisOff} busy={p.busy}
+        fixedRefresh={refresh} initialCuesOnly />
+    </details>
+  );
 
-  if (p.intent === 'beat-grids') {
+  if (p.intent === 'beat-grids' || p.intent === 'stem-beats') {
     return (
-      <Modal open={p.open} onOpenChange={p.onOpenChange} title="Library Tagger · Advanced" width={620}>
-        {p.open && <BeatGridDialogControls onDone={() => p.onOpenChange(false)} analysisOff={p.analysisOff} busy={p.busy} />}
+      <Modal open={p.open} onOpenChange={p.onOpenChange} title={p.intent === 'stem-beats' ? 'Library Tagger · Stem Beats' : 'Library Tagger · Advanced'} width={620}>
+        {p.open && <BeatGridDialogControls onDone={() => p.onOpenChange(false)} analysisOff={p.analysisOff} busy={p.busy}
+          initialCuesOnly={p.intent === 'stem-beats'} />}
       </Modal>
     );
   }
@@ -294,6 +306,7 @@ export default function LibraryTaggingModal(p: Props) {
               )}
             </div>
             {beatGridOptions(false)}
+            {stemBeatsOptions(false)}
             <div className="text-[12px] text-ink" aria-live="polite">
               {anyStep ? <><b>Selected work:</b> {runWork}. The catalogue check covers all of Navidrome.{' '}
                 {!onlyReconcile && (p.batch === 'all' ? 'Other steps process all eligible tracks.' :
@@ -385,6 +398,7 @@ export default function LibraryTaggingModal(p: Props) {
               )}
             </div>
             {beatGridOptions(true)}
+            {stemBeatsOptions(true)}
             <div className="text-[12px] text-ink" aria-live="polite">
               {anyPass ? <><b>Selected work:</b> {rescanWork}. {' '}
                 The catalogue check covers all of Navidrome. {passes.reseed && 'Track similarity rebuilds across the whole library. '}

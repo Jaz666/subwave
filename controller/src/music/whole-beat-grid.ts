@@ -122,7 +122,7 @@ const MAX_BACKGROUND_TRACK_BYTES = 128 * 1024 * 1024;
 const BACKGROUND_RETRY_MS = 30 * 60_000;
 const MAX_BACKGROUND_RETRIES = 512;
 const encounteredWithoutGrid = new WeakSet<object>();
-type QueuedBeatGridTrack = { id?: string | null; duration?: number | null } | undefined;
+type QueuedBeatGridTrack = { id?: string | null; title?: string | null; artist?: string | null; duration?: number | null } | undefined;
 
 function firstQueuedGridUpgrade(
   tracks: readonly QueuedBeatGridTrack[],
@@ -151,6 +151,7 @@ export function prioritizeQueuedWholeBeatGrid(
 
 export async function prepareQueuedWholeBeatGrid(
   tracks: readonly QueuedBeatGridTrack[],
+  log?: (kind: 'mix' | 'warn', message: string) => void,
 ): Promise<void> {
   cancelAnalyzerJobWait('pick-time-grid');
   if (!wholeBeatGridEnabled() || !getDb()) return;
@@ -183,6 +184,9 @@ export async function prepareQueuedWholeBeatGrid(
     backgroundRetries.delete(trackId);
     const startedAt = new Date().toISOString();
     const started = performance.now();
+    const trackLabel = [track.title, track.artist].filter(Boolean).join(' — ') || trackId;
+    const taskLabel = grid ? 'Stem Beats cues' : 'whole-track beat grid';
+    log?.('mix', `${taskLabel}: preparing ${trackLabel}`);
     logEvent(grid ? 'stemBeats.backgroundStarted' : 'beatGrid.backgroundStarted', { trackId, startedAt });
     let result: Preparation | StemBeatsCuePreparation;
     try {
@@ -200,6 +204,19 @@ export async function prepareQueuedWholeBeatGrid(
       fallbackReason: 'fallbackReason' in result ? result.fallbackReason : null,
       reason: 'reason' in result ? result.reason : null,
     });
+    const elapsedSec = ((performance.now() - started) / 1000).toFixed(1);
+    if ('cues' in result) {
+      const incoming = result.cues.incoming.length;
+      const outgoing = result.cues.outgoing.length;
+      log?.('mix', incoming || outgoing
+        ? `Stem Beats cues ready for ${trackLabel} (${incoming} incoming, ${outgoing} outgoing; ${elapsedSec}s)`
+        : `Stem Beats cue scan found no cues for ${trackLabel} (${elapsedSec}s)`);
+    } else if ('grid' in result && (result.outcome === 'measured' || result.outcome === 'reused')) {
+      log?.('mix', `Whole-track beat grid ${result.grid.status} for ${trackLabel}${'device' in result && result.device ? ` (${result.device})` : ''} (${elapsedSec}s)`);
+    } else {
+      const task = grid ? 'Stem Beats cue prep' : 'Whole-track beat grid';
+      log?.('warn', `${task} unavailable for ${trackLabel}: ${'reason' in result ? result.reason : 'unexpected analyzer response'} (${elapsedSec}s)`);
+    }
     if (result.outcome !== 'measured' && result.outcome !== 'reused') {
       if (analyzerJobWaiting('pick-time-grid')) return;
       if (result.outcome === 'conflict' && result.reason === 'The analyzer is busy with pick-time stem separation.') return;

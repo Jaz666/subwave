@@ -24,7 +24,7 @@ type SettingsResponse = {
 };
 
 type Job = {
-  kind: 'beat-grid' | 'stem-beats-selection';
+  kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats';
   status: 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
   total: number;
   ready: number;
@@ -141,9 +141,11 @@ export default function StemsPage() {
             {scannedRows.length.toLocaleString()} of {candidateRows.length.toLocaleString()} eligible tracks scanned · {incomingRows.toLocaleString()} incoming · {outgoingRows.toLocaleString()} outgoing · {bothRows.toLocaleString()} with both · {noCueRows.toLocaleString()} with no cues
           </p>}
           {activeJob && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border border-ink/25 px-3 py-2 text-xs text-muted" role="status">
-            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? 'Last grid job complete' : activeJob.status === 'cancelled' ? 'Last grid job cancelled' : 'Last grid job failed'}</span>
-            <span>{activeJob.ready + activeJob.sparse + activeJob.skipped + activeJob.failed} / {activeJob.total} · {activeJob.ready} ready · {activeJob.sparse} sparse · {activeJob.skipped} skipped · {activeJob.failed} failed</span>
-            {activeJob.prepareCues && <span>{activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} not eligible · {activeJob.cueFailed} cue failures</span>}
+            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'stem-beats' ? 'Preparing Stem Beats cues' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep complete' : 'Last grid job complete') : activeJob.status === 'cancelled' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep cancelled' : 'Last grid job cancelled') : (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep failed' : 'Last grid job failed')}</span>
+            {activeJob.kind === 'stem-beats'
+              ? <span>{activeJob.cuesPrepared + activeJob.noCues + activeJob.cueSkipped + activeJob.cueFailed} / {activeJob.total} · {activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} skipped · {activeJob.cueFailed} failed</span>
+              : <span>{activeJob.ready + activeJob.sparse + activeJob.skipped + activeJob.failed} / {activeJob.total} · {activeJob.ready} ready · {activeJob.sparse} sparse · {activeJob.skipped} skipped · {activeJob.failed} failed</span>}
+            {activeJob.prepareCues && activeJob.kind !== 'stem-beats' && <span>{activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} not eligible · {activeJob.cueFailed} cue failures</span>}
             {activeJob.device && <span>Last grid on {activeJob.device === 'gpu' ? 'CUDA' : 'CPU'}</span>}
             {activeJob.cueError && <span>Stem Beats cue preparation paused: {activeJob.cueError}</span>}
             {activeJob.error && <span>{activeJob.error}</span>}

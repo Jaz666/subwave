@@ -261,6 +261,9 @@ export interface QueueItem {
     clipSec?: number;
     // Absent on saved Legacy Stem Blend queue snapshots.
     kind?: 'stem-blend' | 'stem-beats';
+    // Retain which Stem Blend setting path produced the seam for Desk reporting.
+    // Older persisted blends have no mode and are Legacy by definition.
+    mode?: 'legacy' | 'new-style';
     incomingTrackId?: string;
     // Source-bound extracted windows retained briefly for the Mixing Desk.
     preview?: StemBeatsPreview;

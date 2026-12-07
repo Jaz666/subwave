@@ -20,7 +20,7 @@ type Status = {
   pickTimeDevice: 'cpu' | 'gpu';
   counts: { total: number; whole: number; legacy: number } | null;
   job: {
-    kind: 'beat-grid' | 'stem-beats-selection';
+    kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats';
     status: 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
     total: number;
     ready: number;
@@ -64,7 +64,7 @@ function useBeatGrids(adminFetch: AdminFetch, ready = true) {
 
 const help = 'Whole-track grids help transitions land on the beat, even when a track ends early. Legacy grids cover the beginning or end. When the mixer plays a track from the local MUSIC_LIBRARY_PATH mount, grid-based timing is skipped.';
 
-export function BeatGridRow({ openAdvanced, busy, analysisOff }: { openAdvanced: () => void; busy: boolean; analysisOff: boolean }) {
+export function BeatGridRow({ openAdvanced, openStemBeats, busy, analysisOff }: { openAdvanced: () => void; openStemBeats: () => void; busy: boolean; analysisOff: boolean }) {
   const { adminFetch, ready } = useLibrary();
   const { data, error, action, running } = useBeatGrids(adminFetch, ready);
   const counts = data?.counts;
@@ -91,6 +91,9 @@ export function BeatGridRow({ openAdvanced, busy, analysisOff }: { openAdvanced:
         <Btn sm tone="accent" onClick={openAdvanced} disabled={!data?.enabled || analysisOff || busy || running}>
           <Play size={12} /> Backfill
         </Btn>
+        {data?.prepareCues && <Btn sm onClick={openStemBeats} disabled={!data.enabled || analysisOff || busy || running}>
+          <Activity size={12} /> Stem Beats prep
+        </Btn>}
         {data?.enabled && (
           <Btn sm disabled={action.isPending || data.job?.status === 'cancelling'}
             onClick={() => action.mutate({ suffix: running ? '/backfill' : '', method: 'PATCH', body: { paused: !paused } })}>
@@ -136,10 +139,12 @@ function BeatGridProgress({ job, onPause, onCancel, pending }: {
         <b>{job.status === 'running' && job.paused ? (job.waiting ? 'Backfill paused' : 'Pausing after this track') :
           job.status === 'running' && job.waiting ? 'Waiting for quiet time or library maintenance' :
           job.status === 'cancelling' ? 'Cancelling after this track' :
-          job.status === 'running' ? (job.total ? (job.kind === 'stem-beats-selection' ? 'Preparing selected Stem Beats tracks' : job.prepareCues ? 'Preparing beat grids and Stem Beats cues' : 'Preparing beat grids') : 'Finding eligible tracks') :
-              job.status === 'complete' ? 'Beat grid run complete' :
-                job.status === 'cancelled' ? 'Beat grid run cancelled' : 'Beat grid run failed'}</b>
-        <span>{finished} / {job.total} · {job.ready} ready · {job.sparse} no usable grid · {job.skipped} skipped · {job.failed} failed</span>
+          job.status === 'running' ? (job.waiting ? 'Waiting for the analyzer' : job.kind === 'stem-beats' ? 'Preparing Stem Beats cues' : job.total ? (job.kind === 'stem-beats-selection' ? 'Preparing selected Stem Beats tracks' : job.prepareCues ? 'Preparing beat grids and Stem Beats cues' : 'Preparing beat grids') : 'Finding eligible tracks') :
+              job.status === 'complete' ? (job.kind === 'stem-beats' ? 'Stem Beats cue prep complete' : 'Beat grid run complete') :
+                job.status === 'cancelled' ? (job.kind === 'stem-beats' ? 'Stem Beats cue prep cancelled' : 'Beat grid run cancelled') : (job.kind === 'stem-beats' ? 'Stem Beats cue prep failed' : 'Beat grid run failed')}</b>
+        {job.kind === 'stem-beats'
+          ? <span>{job.cuesPrepared + job.noCues + job.cueSkipped + job.cueFailed} / {job.total} · {job.cuesPrepared} cue-ready · {job.noCues} no cues · {job.cueSkipped} skipped · {job.cueFailed} failed</span>
+          : <span>{finished} / {job.total} · {job.ready} ready · {job.sparse} no usable grid · {job.skipped} skipped · {job.failed} failed</span>}
         {job.prepareCues && <span>Stem Beats: {job.cuesPrepared} cue-ready · {job.noCues} no cues · {job.cueSkipped} not eligible · {job.cueFailed} failed</span>}
         {job.device && <span>Last measured on {job.device === 'gpu' ? 'CUDA' : 'CPU'}</span>}
         {job.fallbackReason && <span>CPU fallback · {job.fallbackReason}</span>}
@@ -160,7 +165,7 @@ function BeatGridProgress({ job, onPause, onCancel, pending }: {
   );
 }
 
-export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy, chooseMode = false, fixedRefresh }: {
+export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy, chooseMode = false, fixedRefresh, initialCuesOnly = false }: {
   adminFetch: AdminFetch;
   ready?: boolean;
   onDone?: () => void;
@@ -168,9 +173,11 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
   busy: boolean;
   chooseMode?: boolean;
   fixedRefresh?: boolean;
+  initialCuesOnly?: boolean;
 }) {
   const { data, error, action, running } = useBeatGrids(adminFetch, ready);
   const [selectedRefresh, setRefresh] = useState(false);
+  const [cuesOnly, setCuesOnly] = useState(initialCuesOnly);
   const refresh = fixedRefresh ?? selectedRefresh;
   const [limit, setLimit] = useState(100);
   return (
@@ -195,16 +202,26 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
         Start or connect the analyzer, then reopen Library Tagger.{' '}
         <a className="font-bold text-vermilion underline" href="/manual/analysis">Analyzer setup help</a>
       </p>}
-      {fixedRefresh === undefined && <fieldset className="grid gap-2">
-        <legend className="mb-2 font-semibold">Beat grid job</legend>
-        <label className="flex items-start gap-2">
-          <input className="accent-[var(--accent)]" type="radio" name="beat-grid-job" checked={!refresh} onChange={() => setRefresh(false)} />
-          <span><b>Prepare beat grids</b><br /><span className="text-muted">Fill gaps in whole-track coverage.</span></span>
-        </label>
-        <label className="flex items-start gap-2">
-          <input className="accent-[var(--accent)]" type="radio" name="beat-grid-job" checked={refresh} onChange={() => setRefresh(true)} />
-          <span><b>Re-measure beat grids</b><br /><span className="text-muted">Refresh tracks that already have a whole-track result.</span></span>
-        </label>
+      {(fixedRefresh === undefined || data?.prepareCues) && <fieldset className="grid gap-2">
+        <legend className="mb-2 font-semibold">Preparation job</legend>
+        {fixedRefresh === undefined && <>
+          <label className="flex items-start gap-2">
+            <input className="accent-[var(--accent)]" type="radio" name="beat-grid-job" checked={!refresh && !cuesOnly} onChange={() => { setRefresh(false); setCuesOnly(false); }} />
+            <span><b>Prepare beat grids</b><br /><span className="text-muted">Fill gaps in whole-track coverage.</span></span>
+          </label>
+          <label className="flex items-start gap-2">
+            <input className="accent-[var(--accent)]" type="radio" name="beat-grid-job" checked={refresh && !cuesOnly} onChange={() => { setRefresh(true); setCuesOnly(false); }} />
+            <span><b>Re-measure beat grids</b><br /><span className="text-muted">Refresh tracks that already have a whole-track result.</span></span>
+          </label>
+        </>}
+        {fixedRefresh !== undefined && <label className="flex items-start gap-2">
+          <input className="accent-[var(--accent)]" type="radio" name="beat-grid-job" checked={!cuesOnly} onChange={() => setCuesOnly(false)} />
+          <span><b>{fixedRefresh ? 'Re-measure beat grids' : 'Prepare beat grids'}</b><br /><span className="text-muted">{fixedRefresh ? 'Refresh existing whole-track results.' : 'Fill gaps in whole-track coverage.'}</span></span>
+        </label>}
+        {data?.prepareCues && <label className="flex items-start gap-2">
+          <input className="accent-[var(--accent)]" type="radio" name="beat-grid-job" checked={cuesOnly} onChange={() => setCuesOnly(true)} />
+          <span><b>{fixedRefresh ? 'Re-scan Stem Beats cues' : 'Prepare Stem Beats cues'}</b><br /><span className="text-muted">Fit cues using saved whole-track grids. Grid timing is not re-measured.</span></span>
+        </label>}
       </fieldset>}
       <div className="flex flex-wrap gap-x-4 gap-y-2">
         <div className="lib-batch">
@@ -237,9 +254,11 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
       onCancel={() => action.mutate({ suffix: '/cancel' })} pending={action.isPending} />}
       <div className="flex justify-end gap-2 border-t border-dashed border-separator-strong pt-3">
         {onDone && <Btn onClick={onDone}>Close</Btn>}
-        <Btn tone="accent" disabled={!data?.enabled || analysisOff || busy || running || action.isPending}
-          onClick={() => action.mutate({ suffix: '/backfill', body: { limit, refresh } }, { onSuccess: onDone })}>
-          <Play size={12} /> {refresh ? 'Re-measure beat grids' : 'Prepare beat grids'}
+        <Btn tone="accent" disabled={!data?.enabled || analysisOff || busy || running || action.isPending || (cuesOnly && !data?.prepareCues)}
+          onClick={() => action.mutate({ suffix: '/backfill', body: {
+            limit, refresh: cuesOnly ? false : refresh, cuesOnly, refreshCues: cuesOnly && !!fixedRefresh,
+          } }, { onSuccess: onDone })}>
+          <Play size={12} /> {cuesOnly ? (fixedRefresh ? 'Re-scan Stem Beats cues' : 'Prepare Stem Beats cues') : refresh ? 'Re-measure beat grids' : 'Prepare beat grids'}
         </Btn>
       </div>
     </div>

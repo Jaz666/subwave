@@ -340,7 +340,7 @@ function beautifyLog(raw: string): { text: string; cls: string } {
 
 export default function TaggingPanel(p: TaggingPanelProps) {
   const [modalOpen, setModalOpen] = useState(false);
-  const [modalIntent, setModalIntent] = useState<'reembed' | 'beat-grids' | 'maintenance' | null>(null);
+  const [modalIntent, setModalIntent] = useState<'reembed' | 'beat-grids' | 'stem-beats' | 'maintenance' | null>(null);
   // Keyed on the run's finishedAt so a NEW failure re-shows the banner.
   const [dismissedFailAt, setDismissedFailAt] = useState<string | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
@@ -603,7 +603,7 @@ export default function TaggingPanel(p: TaggingPanelProps) {
     runLog.download(id).catch((e: unknown) => notify.err(e instanceof Error ? e.message : String(e)));
   };
 
-  const openModal = (intent: 'reembed' | 'beat-grids' | 'maintenance' | null = null) => {
+  const openModal = (intent: 'reembed' | 'beat-grids' | 'stem-beats' | 'maintenance' | null = null) => {
     setModalIntent(intent);
     setModalOpen(true);
   };
@@ -828,7 +828,8 @@ export default function TaggingPanel(p: TaggingPanelProps) {
             )}
           </span>
         </div>
-        <BeatGridRow openAdvanced={() => openModal('beat-grids')} busy={p.busy || running} analysisOff={analysisOff} />
+        <BeatGridRow openAdvanced={() => openModal('beat-grids')} openStemBeats={() => openModal('stem-beats')}
+          busy={p.busy || running} analysisOff={analysisOff} />
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 border-t border-dashed border-separator-strong pt-3">
           <span className="caption flex items-center gap-2">
             <Activity size={13} /> Audio fingerprint · sounds-like

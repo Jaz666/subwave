@@ -89,20 +89,21 @@ router.patch('/library/beat-grids', requireAdmin, async (req, res) => {
 });
 
 router.post('/library/beat-grids/backfill', requireAdmin, (req, res) => {
-  const { limit = 100, refresh = false, trackIds, refreshCues = false } = req.body ?? {};
+  const { limit = 100, refresh = false, trackIds, refreshCues = false, cuesOnly = false } = req.body ?? {};
   if (!Number.isInteger(limit) || limit < 0 || typeof refresh !== 'boolean'
-    || typeof refreshCues !== 'boolean'
+    || typeof refreshCues !== 'boolean' || typeof cuesOnly !== 'boolean'
     || (trackIds !== undefined && (!Array.isArray(trackIds) || trackIds.length < 1
       || trackIds.length > 5000 || trackIds.some((id: unknown) => typeof id !== 'string' || !id)))) {
     return res.status(400).json({ error: 'Invalid beat grid backfill limit or mode.' });
   }
   if (!wholeBeatGridEnabled()) return res.status(409).json({ error: 'Beat This is off.' });
-  if (trackIds && (settings.get().transitions.stemsEnabled === false
+  if ((trackIds || cuesOnly) && (settings.get().transitions.stemsEnabled === false
     || settings.get().transitions.stemsStyle !== 'new-style'
     || settings.get().transitions.newStyleStemBeats !== true)) {
-    return res.status(409).json({ error: 'Enable New Style Stem Beats to scan selected tracks.' });
+    return res.status(409).json({ error: 'Enable New Style Stem Beats to prepare its cues.' });
   }
-  if (!startBeatGridBackfill(limit, refresh, () => tagger.running, trackIds, refreshCues)) {
+  if (!startBeatGridBackfill(limit, refresh, () => tagger.running, trackIds, refreshCues,
+    (kind, message) => queue.log(kind, message), cuesOnly)) {
     return res.status(409).json({ error: 'Library maintenance is already running or the library is unavailable.' });
   }
   return res.status(202).json(beatGridStatus());
@@ -128,7 +129,15 @@ router.post('/library/track/:id/beat-grid', requireAdmin, async (req, res) => {
     return res.status(400).json({ error: 'device must be auto, cpu or gpu' });
   }
   try {
-    const result = await prepareWholeBeatGrid(String(req.params.id), device);
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Whole-track beat grid: preparing ${name}`);
+    const result = await prepareWholeBeatGrid(id, device);
+    queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+      result.outcome === 'measured' || result.outcome === 'reused'
+        ? `Whole-track beat grid ${result.grid.status} for ${name}${'device' in result && result.device ? ` (${result.device})` : ''}`
+        : `Whole-track beat grid ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
     const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
     return res.status(status[result.outcome]).json(result);
   } catch {
@@ -138,7 +147,19 @@ router.post('/library/track/:id/beat-grid', requireAdmin, async (req, res) => {
 
 router.post('/library/track/:id/stem-beats-cues', requireAdmin, async (req, res) => {
   try {
-    const result = await prepareStemBeatsCues(String(req.params.id));
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Stem Beats cues: preparing ${name}`);
+    const result = await prepareStemBeatsCues(id);
+    if (result.outcome === 'measured' || result.outcome === 'reused') {
+      queue.log('analyze', result.cues.incoming.length || result.cues.outgoing.length
+        ? `Stem Beats cues ready for ${name} (${result.cues.incoming.length} incoming, ${result.cues.outgoing.length} outgoing)`
+        : `Stem Beats cue scan found no cues for ${name}`);
+    } else {
+      queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+        `Stem Beats cue prep ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
+    }
     const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
     return res.status(status[result.outcome]).json(result);
   } catch {
