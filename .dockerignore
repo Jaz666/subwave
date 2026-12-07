@@ -16,7 +16,8 @@ state
 # .env.example whitelisted so docs/templates still ship.
 **/.env
 **/.env.*
-!**/.env.example
+# Keep this exception at the root so Docker skips private runtime directories.
+!/.env.example
 
 # tts-bench writes a WAV per render under its reports/ by default (~30 MB a
 # run), and the dev stack bind-mounts controller/scripts, so a run there lands
