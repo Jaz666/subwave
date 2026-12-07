@@ -774,6 +774,11 @@ export const DEFAULTS = {
   },
   // Transition scheduling + stem-blend rendering (docs/stem-transitions-research.md).
   transitions: {
+    // Umbrella switch and path selector. Existing installs stay on the
+    // upstream path; the defaults preserve existing stem settings behavior.
+    stemsEnabled: true,
+    stemsStyle: 'legacy' as 'legacy' | 'new-style',
+    newStyleStemBlends: false,
     // Hold each queued pick unsent until its successor is known (or the on-air
     // track nears its end), so its exit stamps — adaptive crossfade length, and
     // stem-blend clips — can be sized for the actual pair (#749). Kill-switch: off

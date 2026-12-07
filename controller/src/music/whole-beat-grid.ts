@@ -8,7 +8,15 @@ import * as settings from '../settings.js';
 import { beatGridSourceSchema, wholeTrackBeatGridSchema, type BeatGridSource, type WholeTrackBeatGrid } from '../schemas/beat-grid.js';
 import { envStr } from '../util/env.js';
 import { requestStemBeatsCues, requestWholeBeatGrid, type BeatGridDevice } from './analyzer.js';
-import { analyzerJobActive, claimAnalyzerJob, releaseAnalyzerJob } from './analyzer-job-slot.js';
+import { bulkPassRunning } from './tagger-lock.js';
+import {
+  analyzerJobActive,
+  analyzerJobWaiting,
+  cancelAnalyzerJobWait,
+  claimAnalyzerJob,
+  prioritizeAnalyzerJob,
+  releaseAnalyzerJob,
+} from './analyzer-job-slot.js';
 import { stemBeatsDanceGenres } from './stem-beats-eligibility.js';
 import { getDb, getDbNonce, getTrackLite, requireDb } from './library-db.js';
 import * as subsonic from './subsonic.js';
@@ -114,14 +122,50 @@ const MAX_BACKGROUND_TRACK_BYTES = 128 * 1024 * 1024;
 const BACKGROUND_RETRY_MS = 30 * 60_000;
 const MAX_BACKGROUND_RETRIES = 512;
 const encounteredWithoutGrid = new WeakSet<object>();
+type QueuedBeatGridTrack = { id?: string | null; duration?: number | null } | undefined;
+
+function firstQueuedGridUpgrade(
+  tracks: readonly QueuedBeatGridTrack[],
+  dbNonce: string,
+): QueuedBeatGridTrack {
+  return tracks.find(track => {
+    if (!track?.id || !track.duration || track.duration < 0 || track.duration > MAX_BACKGROUND_TRACK_SEC) return false;
+    const row = snapshot(track.id);
+    if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES || savedGridFor(row)) return false;
+    const retry = backgroundRetries.get(track.id);
+    return !(retry && retry.dbNonce === dbNonce && sameSnapshot(retry.row, row) && Date.now() < retry.after);
+  });
+}
+
+/** Reserve the next analyzer turn when a queued track needs its first grid. */
+export function prioritizeQueuedWholeBeatGrid(
+  tracks: readonly QueuedBeatGridTrack[],
+): boolean {
+  cancelAnalyzerJobWait('pick-time-grid');
+  if (!wholeBeatGridEnabled() || bulkPassRunning() || !getDb()) return false;
+  const track = firstQueuedGridUpgrade(tracks, getDbNonce());
+  if (!track) return false;
+  prioritizeAnalyzerJob('pick-time-grid');
+  return true;
+}
 
 export async function prepareQueuedWholeBeatGrid(
-  tracks: readonly ({ id?: string | null; duration?: number | null } | undefined)[],
+  tracks: readonly QueuedBeatGridTrack[],
 ): Promise<void> {
-  if (!wholeBeatGridEnabled() || preparing || analyzerJobActive('pick-time-stems') || !getDb()) return;
+  cancelAnalyzerJobWait('pick-time-grid');
+  if (!wholeBeatGridEnabled() || !getDb()) return;
   const dbNonce = getDbNonce();
-  const prepareCues = settings.get().transitions.newStyleStemBeats;
-  for (const track of tracks) {
+  if (preparing) {
+    if (firstQueuedGridUpgrade(tracks, dbNonce)) prioritizeAnalyzerJob('pick-time-grid');
+    return;
+  }
+  const transitions = settings.get().transitions;
+  const prepareCues = transitions.stemsEnabled !== false
+    && transitions.stemsStyle === 'new-style'
+    && transitions.newStyleStemBeats === true;
+  const gridUpgrade = firstQueuedGridUpgrade(tracks, dbNonce);
+  const orderedTracks = gridUpgrade ? [gridUpgrade, ...tracks.filter(track => track !== gridUpgrade)] : tracks;
+  for (const track of orderedTracks) {
     if (!track?.id || !track.duration || track.duration < 0 || track.duration > MAX_BACKGROUND_TRACK_SEC) continue;
     const row = snapshot(track.id);
     if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES) continue;
@@ -144,7 +188,7 @@ export async function prepareQueuedWholeBeatGrid(
     try {
       result = grid
         ? await prepareStemBeatsCues(trackId)
-        : await prepareWholeBeatGrid(trackId, settings.get().audio.beatGridPickTimeDevice);
+        : await prepareWholeBeatGrid(trackId, settings.get().audio.beatGridPickTimeDevice, false, 'pick-time-grid');
     } catch {
       result = { outcome: 'failed', reason: 'Background analysis request failed.' };
     }
@@ -157,6 +201,7 @@ export async function prepareQueuedWholeBeatGrid(
       reason: 'reason' in result ? result.reason : null,
     });
     if (result.outcome !== 'measured' && result.outcome !== 'reused') {
+      if (analyzerJobWaiting('pick-time-grid')) return;
       if (result.outcome === 'conflict' && result.reason === 'The analyzer is busy with pick-time stem separation.') return;
       backgroundRetries.set(trackId, { row, dbNonce, after: Date.now() + BACKGROUND_RETRY_MS });
       if (backgroundRetries.size > MAX_BACKGROUND_RETRIES) {
@@ -168,11 +213,19 @@ export async function prepareQueuedWholeBeatGrid(
   }
 }
 
-export async function prepareWholeBeatGrid(trackId: string, device: BeatGridDevice = 'auto', refresh = false): Promise<Preparation> {
+export async function prepareWholeBeatGrid(
+  trackId: string,
+  device: BeatGridDevice = 'auto',
+  refresh = false,
+  job: 'beat-grid' | 'pick-time-grid' = 'beat-grid',
+): Promise<Preparation> {
   if (!wholeBeatGridEnabled()) {
     return { outcome: 'unavailable', reason: 'Beat This is off.' };
   }
-  if (preparing) return { outcome: 'conflict', reason: 'An analysis job is already preparing a grid or cues.' };
+  if (preparing) {
+    prioritizeAnalyzerJob(job);
+    return { outcome: 'conflict', reason: 'An analysis job is already preparing a grid or cues.' };
+  }
   const before = snapshot(trackId);
   if (!before) return { outcome: 'missing', reason: 'This track is not in the library.' };
   const dbNonce = getDbNonce();
@@ -182,14 +235,18 @@ export async function prepareWholeBeatGrid(trackId: string, device: BeatGridDevi
 
   preparing = true;
   try {
-    if (!claimAnalyzerJob('beat-grid')) {
-      return { outcome: 'conflict', reason: 'The analyzer is busy with pick-time stem separation.' };
+    if (!claimAnalyzerJob(job)) {
+      return { outcome: 'conflict', reason: analyzerJobWaiting('pick-time-grid')
+        ? 'The analyzer is reserved for a pick-time grid upgrade.'
+        : analyzerJobActive('pick-time-stems')
+          ? 'The analyzer is busy with pick-time stem separation.'
+          : 'The analyzer is busy with another analysis job.' };
     }
     let answer;
     try {
       answer = await requestWholeBeatGrid(trackId, 'beat_grid', cached?.source, device, path ?? undefined);
     } finally {
-      releaseAnalyzerJob('beat-grid');
+      releaseAnalyzerJob(job);
     }
     if (answer?.status === 'unavailable') {
       return { outcome: 'unavailable', reason: answer.reason ?? 'Beat This is unavailable on the analyzer.' };
@@ -267,12 +324,59 @@ export function cachedStemBeatsCues(trackId: string) {
   return parsed.success ? { grid, revision: row.revision, cues: parsed.data } : null;
 }
 
+export function listStemBeatsCandidates() {
+  if (!getDb()) return [];
+  const rows = requireDb().prepare(`
+    SELECT t.id, t.title, t.artist, t.album, t.bpm, t.genres, t.file_size AS bytes,
+           t.file_path AS path, t.rowid AS rowId, g.revision, g.grid_json AS gridJson,
+           g.grid_blob AS gridBlob, g.encoding_version AS encodingVersion, g.source_bytes AS sourceBytes,
+           EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision) AS hasCues,
+           c.cues_json AS cuesJson
+    FROM tracks t
+    LEFT JOIN whole_track_beat_grids g ON g.track_id = t.id
+    LEFT JOIN stem_beats_cues c ON c.track_id = t.id AND c.grid_revision = g.revision
+    WHERE t.bpm BETWEEN 90 AND 180
+    ORDER BY lower(coalesce(t.artist, '')), lower(coalesce(t.album, '')), lower(coalesce(t.title, ''))
+  `).all() as Array<{
+    id: string; title: string | null; artist: string | null; album: string | null;
+    bpm: number; genres: string | null; bytes: number | null; path: string | null;
+    rowId: number; revision: string | null; gridJson: string | null; gridBlob: Buffer | null;
+    encodingVersion: number | null; sourceBytes: number | null; hasCues: number; cuesJson: string | null;
+  }>;
+  return rows.flatMap(row => {
+    let genres: unknown;
+    try { genres = row.genres ? JSON.parse(row.genres) : null; } catch { return []; }
+    if (!stemBeatsDanceGenres(genres)) return [];
+    const grid = savedGridFor(row);
+    let cues: z.infer<typeof stemBeatsCuesSchema> | null = null;
+    try {
+      if (grid?.status === 'ready' && row.revision && row.cuesJson) {
+        const parsed = stemBeatsCuesSchema.safeParse(JSON.parse(row.cuesJson));
+        if (parsed.success) cues = parsed.data;
+      }
+    } catch { /* malformed cue evidence is unscanned */ }
+    return [{
+      id: row.id,
+      title: row.title ?? '',
+      artist: row.artist ?? '',
+      album: row.album ?? '',
+      scanned: cues !== null,
+      incomingReady: (cues?.incoming.length ?? 0) > 0,
+      outgoingReady: (cues?.outgoing.length ?? 0) > 0,
+    }];
+  });
+}
+
 type StemBeatsCuePreparation =
   | { outcome: 'measured' | 'reused'; cues: z.infer<typeof stemBeatsCuesSchema> }
   | { outcome: 'missing' | 'unavailable' | 'conflict' | 'failed'; reason: string };
 
-export async function prepareStemBeatsCues(trackId: string): Promise<StemBeatsCuePreparation> {
+export async function prepareStemBeatsCues(trackId: string, refresh = false): Promise<StemBeatsCuePreparation> {
   if (!wholeBeatGridEnabled()) return { outcome: 'unavailable', reason: 'Beat This is off.' };
+  const transitions = settings.get().transitions;
+  if (transitions.stemsEnabled === false || transitions.stemsStyle !== 'new-style' || transitions.newStyleStemBeats !== true) {
+    return { outcome: 'unavailable', reason: 'New Style Stem Beats is off.' };
+  }
   if (preparing) return { outcome: 'conflict', reason: 'An analysis job is already preparing a grid or cues.' };
   const before = snapshot(trackId);
   if (!before) return { outcome: 'missing', reason: 'This track is not in the library.' };
@@ -287,14 +391,21 @@ export async function prepareStemBeatsCues(trackId: string): Promise<StemBeatsCu
   preparing = true;
   if (!claimAnalyzerJob('beat-grid')) {
     preparing = false;
-    return { outcome: 'conflict', reason: 'The analyzer is busy with pick-time stem work.' };
+    return {
+      outcome: 'conflict',
+      reason: analyzerJobWaiting('pick-time-grid')
+        ? 'The analyzer is reserved for a pick-time grid upgrade.'
+        : analyzerJobActive('pick-time-stems')
+          ? 'The analyzer is busy with pick-time stem separation.'
+          : 'The analyzer is busy with another analysis job.',
+    };
   }
   try {
     const saved = requireDb().prepare(
       'SELECT cues_json FROM stem_beats_cues WHERE track_id = ? AND grid_revision = ?',
     ).pluck().get(trackId, revision);
     // Check the current raw stream as a same-size replacement can precede the library scan.
-    if (typeof saved === 'string') {
+    if (!refresh && typeof saved === 'string') {
       const stored = stemBeatsCuesSchema.safeParse(JSON.parse(saved));
       if (stored.success) {
         const verified = await requestWholeBeatGrid(trackId, 'beat_grid_source');

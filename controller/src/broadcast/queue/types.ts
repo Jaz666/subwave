@@ -9,6 +9,7 @@ import type { ClipSeamCues } from '../stem-seam.js';
 import type { TransitionEffect } from '../../settings/vocab.js';
 import type { MixDropReason } from '../../schemas/transitions.js';
 import type { FlowPlayback } from '../../music/sub-flow-playback.js';
+import type { StemBeatsPreview } from '../../music/stem-beats-extraction.js';
 
 // A persona as it flows through the queue's voice path — only `id`/`name`/
 // `djMode` are read here; the rest rides through to tts.speak()/voiceGainDb().
@@ -257,8 +258,12 @@ export interface QueueItem {
   // is pre-rendered) and it cues in past the head the clip already played.
   stemBlend?: ClipSeamCues & {
     clipPath: string;
+    clipSec?: number;
     // Absent on saved Legacy Stem Blend queue snapshots.
     kind?: 'stem-blend' | 'stem-beats';
+    incomingTrackId?: string;
+    // Source-bound extracted windows retained briefly for the Mixing Desk.
+    preview?: StemBeatsPreview;
     // Persist the provisional exit so restart recovery can undo it exactly.
     originalExit?: Pick<Track, 'washout' | 'washoutAuto' | 'washoutDelay' | 'loop' | 'loopBar' | 'crossSec'>;
   } | null;

@@ -18,7 +18,8 @@ import { flowSelectionFits } from '../music/sub-flow-selection.js';
 import { discardFlow, expectFlowPlayback, flowPlaybackUri, sweepFlowAudio, type FlowPlayback } from '../music/sub-flow-playback.js';
 import * as mix from '../music/mix.js';
 import { planStemBeatsPair } from '../music/stem-beats-pair.js';
-import { cachedWholeBeatGrid, prepareQueuedWholeBeatGrid, wholeBeatGridEnabled } from '../music/whole-beat-grid.js';
+import { cachedWholeBeatGrid, prepareQueuedWholeBeatGrid, prioritizeQueuedWholeBeatGrid, wholeBeatGridEnabled } from '../music/whole-beat-grid.js';
+import { cancelAnalyzerJobWait } from '../music/analyzer-job-slot.js';
 import * as library from '../music/library.js';
 import * as lyricsSources from '../music/lyrics-sources.js';
 import * as loudness from '../music/loudness.js';
@@ -137,6 +138,7 @@ import * as fadePolicy from './fade-policy.js';
 import * as stemBlend from './stem-blend.js';
 import { gridTransitionPolicy } from './grid-transition-policy.js';
 import * as stemBeats from './stem-beats.js';
+import { stemBeatsEnabled } from './regular-stem-mode.js';
 import * as pickStems from './pick-stems.js';
 import type {
   DjLogEntry,
@@ -1324,6 +1326,7 @@ class Queue {
     // Candidate admission is deferred out of the queue mutation. It is never
     // awaited and makes no provider request while the feature is off.
     admitSleeveNotesLater(track, 'queue');
+    void this.maybePrepareQueuedBeatGrid().catch(() => {});
     this.drainToLiquidsoap();  // fire-and-forget
     // LRCLIB synced-lyrics fallback (music/lyrics-sources.ts): asked now, while
     // the track waits its turn, so a refused lookup has minutes to clear before
@@ -2678,7 +2681,7 @@ class Queue {
           successor = this.upcoming[this.upcoming.indexOf(item) + 1] ?? null;
           if (successor && !successor.flow) {
             pairTiming = this.applyPairStamps(item, successor);
-            if (settings.get().transitions.newStyleStemBeats && item.track.id && successor.track.id
+            if (stemBeatsEnabled() && item.track.id && successor.track.id
               && !cappedExit && boundaryCueSec == null) {
               try {
                 const proposal = planStemBeatsPair(item.track.id, successor.track.id);
@@ -2724,9 +2727,11 @@ class Queue {
                   outCapped: cappedExit || boundaryCueSec != null,
                   outTrimEndSec: trim.cueOutSec,
                   inHeadTrimmed: inTrim.cueInSec != null,
+                  log: message => this.log('mix', message),
                 },
               );
-              if (blend && this.upcoming.includes(item) && this.upcoming.includes(successor) && !this.drainIneligible(successor)) {
+              if (blend && item.track.id && successor.track.id
+                && this.upcoming.includes(item) && this.upcoming.includes(successor) && !this.drainIneligible(successor)) {
                 const previousBlend = item.stemBlend;
                 // A recovered proposal already stripped this track's exit.
                 // Keep the FIRST snapshot across re-renders; legacy proposals
@@ -2746,7 +2751,7 @@ class Queue {
                 delete item.track.loop;
                 delete item.track.loopBar;
                 item.track.crossSec = stemBlend.CLIP_SEAM_CROSS_SEC;
-                item.stemBlend = { ...blend, kind: beats ? 'stem-beats' : 'stem-blend', originalExit: originalExit ? Object.fromEntries(
+                item.stemBlend = { ...blend, kind: beats ? 'stem-beats' : 'stem-blend', incomingTrackId: successor.track.id, originalExit: originalExit ? Object.fromEntries(
                   STEM_BLEND_EXIT_KEYS.filter(key => key in originalExit)
                     .map(key => [key, originalExit[key]]),
                 ) : undefined };
@@ -7162,9 +7167,18 @@ class Queue {
   }
 
   async maybePrepareQueuedBeatGrid(): Promise<void> {
-    if (!wholeBeatGridEnabled() || settings.get().audio.beatGridBackgroundPaused || !(this.upcoming[0] || this.current)) return;
+    if (!wholeBeatGridEnabled() || settings.get().audio.beatGridBackgroundPaused || !(this.upcoming[0] || this.current)) {
+      cancelAnalyzerJobWait('pick-time-grid');
+      return;
+    }
+    const tracks = [this.upcoming[0]?.track, this.current?.track];
+    prioritizeQueuedWholeBeatGrid(tracks);
     const { tagger } = await import('./tagger.js');
-    if (!tagger.running && !settings.get().audio.beatGridBackgroundPaused) await prepareQueuedWholeBeatGrid([this.upcoming[0]?.track, this.current?.track]);
+    if (tagger.running || settings.get().audio.beatGridBackgroundPaused) {
+      cancelAnalyzerJobWait('pick-time-grid');
+      return;
+    }
+    await prepareQueuedWholeBeatGrid(tracks);
   }
 
   // Poll now-playing.json every 1.5s and dispatch track changes. Each tick also
@@ -7186,9 +7200,9 @@ class Queue {
       // tick. Drain holds are time-gated, and push() only fires the drain on
       // mutation — the clock advancing past a deadline has to re-trigger it
       // from here (cheap: senderBusy + an immediate hold-break otherwise).
+      void this.maybePrepareQueuedBeatGrid().catch(() => {}); // Optional work stays off the handoff path.
       this.maybeDeadlinePick();
       void this.drainToLiquidsoap();
-      void this.maybePrepareQueuedBeatGrid().catch(() => {}); // Optional work stays off the handoff path.
       // Auto-return (S19) rides this tick rather than a timer of its own: the
       // deadline moves with every press and every queue change, and 1.5s is
       // well inside a clock counted in minutes.

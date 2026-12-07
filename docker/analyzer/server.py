@@ -890,6 +890,8 @@ async def analyze(req: AnalyzeRequest):
             payload["stem_beats_window"] = req.stem_beats_window
         if facets == ["stem_beats_cues"] and req.stem_beats_grid is not None:
             payload["stem_beats_grid"] = req.stem_beats_grid
+        if facets == ["stem_beats_audition"] and req.stem_beats_audition is not None:
+            payload["stem_beats_audition"] = req.stem_beats_audition
         if facets in (["beat_grid"], ["beat_grid_source"], ["stem_beats_cues"]) and req.whole_beat_grid_opt_in:
             payload["whole_beat_grid_opt_in"] = True
         if req.tail_vocals:

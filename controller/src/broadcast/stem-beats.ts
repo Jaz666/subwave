@@ -4,15 +4,17 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { config } from '../config.js';
 import * as settings from '../settings.js';
+import { stemBeatsEnabled } from './regular-stem-mode.js';
 import * as analyzer from '../music/analyzer.js';
 import * as loudness from '../music/loudness.js';
 import { planStemBeatsPair } from '../music/stem-beats-pair.js';
-import { withStemBeatsWindows } from '../music/stem-beats-extraction.js';
+import { withStemBeatsWindows, type StemBeatsPreview } from '../music/stem-beats-extraction.js';
 import { bulkPassRunning } from '../music/tagger-lock.js';
 import { separationInFlight } from './pick-stems.js';
 import { renderStandsDown } from './pick-stems-policy.js';
 import { HARD_DEADLINE_SEC } from './drain-policy.js';
 import { clipSeamCues } from './stem-seam.js';
+import { claimAnalyzerJob, releaseAnalyzerJob } from '../music/analyzer-job-slot.js';
 
 export type StemBeatsTrack = loudness.LoudnessTrack & { title?: string | null; gainDb?: number };
 
@@ -20,9 +22,9 @@ export async function maybeRenderStemBeats(
   outgoing: StemBeatsTrack,
   incoming: StemBeatsTrack,
   remainingSec: number | null,
-): Promise<{ clipPath: string; clipSec: number; outCueSec: number; inCueSec: number } | null> {
+): Promise<{ clipPath: string; clipSec: number; outCueSec: number; inCueSec: number; preview: StemBeatsPreview } | null> {
   const s = settings.get();
-  if (s.transitions.newStyleStemBeats !== true || s.transitions.stemBlends !== true
+  if (!stemBeatsEnabled()
       || s.transitions.pairDrain === false || !settings.getEffectivePersona()?.djMode
       || !outgoing.id || !incoming.id || remainingSec == null || bulkPassRunning()) return null;
   if (renderStandsDown({
@@ -42,6 +44,7 @@ export async function maybeRenderStemBeats(
   const finalPath = path.join(transitions, name);
   const stagedPath = `${finalPath}.tmp`;
   const deadlineMs = Date.now() + budgetMs;
+  if (!claimAnalyzerJob('pick-time-stems')) return null;
   try {
     const result = await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing: outWindow, incoming: inWindow }) => {
       const timeoutMs = Math.max(1, Math.min(120_000, deadlineMs - Date.now()));
@@ -69,12 +72,21 @@ export async function maybeRenderStemBeats(
       await copyFile(output, stagedPath);
       if ((await stat(stagedPath)).size < 44) throw new Error('Stem Beats audition clip is empty.');
       await rename(stagedPath, finalPath);
-      return { clipPath: finalPath, clipSec: clip.clip_sec, ...cues };
-    });
+      return {
+        clipPath: finalPath, clipSec: clip.clip_sec, ...cues,
+        preview: {
+          directory: path.dirname(outWindow.directory),
+          outgoingTrackId: outgoing.id!, incomingTrackId: incoming.id!,
+          outgoing: outWindow, incoming: inWindow,
+        },
+      };
+    }, { retainOnSuccess: true });
     return result;
   } catch {
     await rm(stagedPath, { force: true }).catch(() => {});
     await rm(finalPath, { force: true }).catch(() => {});
     return null;
+  } finally {
+    releaseAnalyzerJob('pick-time-stems');
   }
 }

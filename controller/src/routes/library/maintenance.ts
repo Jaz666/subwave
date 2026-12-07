@@ -33,7 +33,7 @@ import { parseIntSafe, encodeCursor, decodeCursor } from './params.js';
 import { withStemBeatsWindows } from '../../music/stem-beats-extraction.js';
 import { requestStemBeatsAudition } from '../../music/analyzer.js';
 import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
-import { prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
+import { listStemBeatsCandidates, prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
 import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
 
 type ManualTagBody = z.output<ReturnType<typeof manualTagSchema>>;
@@ -57,6 +57,14 @@ export const router = express.Router();
 
 router.get('/library/beat-grids', requireAdmin, (_req, res) => res.json(beatGridStatus()));
 
+router.get('/library/stem-beats/candidates', requireAdmin, (_req, res) => {
+  try {
+    return res.json({ tracks: listStemBeatsCandidates() });
+  } catch {
+    return res.status(503).json({ error: 'Stem Beats candidates could not be read.' });
+  }
+});
+
 router.patch('/library/beat-grids', requireAdmin, async (req, res) => {
   const { paused, enabled, pickTimeDevice } = req.body ?? {};
   if ((paused === undefined && enabled === undefined && pickTimeDevice === undefined) ||
@@ -65,21 +73,36 @@ router.patch('/library/beat-grids', requireAdmin, async (req, res) => {
     (enabled !== undefined && typeof enabled !== 'boolean')) {
     return res.status(400).json({ error: 'Invalid Beat grids setting.' });
   }
-  await settings.update({ audio: {
-    ...(paused !== undefined ? { beatGridBackgroundPaused: paused } : {}),
-    ...(enabled !== undefined ? { wholeTrackBeatGrids: enabled } : {}),
-    ...(pickTimeDevice !== undefined ? { beatGridPickTimeDevice: pickTimeDevice } : {}),
-  } });
+  try {
+    await settings.update({ audio: {
+      ...(paused !== undefined ? { beatGridBackgroundPaused: paused } : {}),
+      ...(enabled !== undefined ? { wholeTrackBeatGrids: enabled } : {}),
+      ...(pickTimeDevice !== undefined ? { beatGridPickTimeDevice: pickTimeDevice } : {}),
+    } });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('one-way opt-in')) {
+      return res.status(409).json({ error: error.message });
+    }
+    throw error;
+  }
   return res.json(beatGridStatus());
 });
 
 router.post('/library/beat-grids/backfill', requireAdmin, (req, res) => {
-  const { limit = 100, refresh = false } = req.body ?? {};
-  if (!Number.isInteger(limit) || limit < 0 || typeof refresh !== 'boolean') {
+  const { limit = 100, refresh = false, trackIds, refreshCues = false } = req.body ?? {};
+  if (!Number.isInteger(limit) || limit < 0 || typeof refresh !== 'boolean'
+    || typeof refreshCues !== 'boolean'
+    || (trackIds !== undefined && (!Array.isArray(trackIds) || trackIds.length < 1
+      || trackIds.length > 5000 || trackIds.some((id: unknown) => typeof id !== 'string' || !id)))) {
     return res.status(400).json({ error: 'Invalid beat grid backfill limit or mode.' });
   }
   if (!wholeBeatGridEnabled()) return res.status(409).json({ error: 'Beat This is off.' });
-  if (!startBeatGridBackfill(limit, refresh, () => tagger.running)) {
+  if (trackIds && (settings.get().transitions.stemsEnabled === false
+    || settings.get().transitions.stemsStyle !== 'new-style'
+    || settings.get().transitions.newStyleStemBeats !== true)) {
+    return res.status(409).json({ error: 'Enable New Style Stem Beats to scan selected tracks.' });
+  }
+  if (!startBeatGridBackfill(limit, refresh, () => tagger.running, trackIds, refreshCues)) {
     return res.status(409).json({ error: 'Library maintenance is already running or the library is unavailable.' });
   }
   return res.status(202).json(beatGridStatus());

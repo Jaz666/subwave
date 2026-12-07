@@ -324,6 +324,10 @@ export interface LoudnessForm {
 }
 
 export interface TransitionsForm {
+  stemsEnabled: boolean;
+  stemsStyle: 'legacy' | 'new-style';
+  newStyleStemBlends: boolean;
+  newStyleStemBeats: boolean;
   pairDrain: boolean;   // hold picks until the successor is known (#749 fix)
   stemBlends: boolean;  // pre-rendered stem-blend seams (needs pairDrain + stem cache)
   pickTimeStems: boolean;  // separate a held pick's missing stems while it waits (#2197)
@@ -490,6 +494,10 @@ export interface SettingsData {
      *  posted as `{ tagger: { auto } }`. Absent on an older controller. */
     tagger?: { auto?: TaggerAutoSettings };
     transitions?: {
+      stemsEnabled?: boolean;
+      stemsStyle?: 'legacy' | 'new-style';
+      newStyleStemBlends?: boolean;
+      newStyleStemBeats?: boolean;
       pairDrain?: boolean;
       stemBlends?: boolean;
       pickTimeStems?: boolean;

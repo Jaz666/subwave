@@ -225,6 +225,8 @@ export interface RequestResult {
 /** `/state` response. The booth log (`djLog`) is operator diagnostics and is
  *  not part of this public read; older controllers still send it. */
 export interface StationState {
+  /** Queue's live-edge current item. A buffered listener may still hear the prior track. */
+  current?: QueueEntry | null;
   upcoming: QueueEntry[];
   /** What `upcoming[].airsAt` means: 'fade-start' is the instant the item's
    *  fade in begins, with each seam's overlap already taken off. Absent on an

@@ -1,10 +1,16 @@
-export type AnalyzerJob = 'beat-grid' | 'pick-time-stems';
+export type AnalyzerJob = 'pick-time-grid' | 'beat-grid' | 'pick-time-stems';
 
 let active: AnalyzerJob | null = null;
+let pickTimeGridWaiting = false;
 
 export function claimAnalyzerJob(job: AnalyzerJob): boolean {
-  if (active) return false;
+  if (active) {
+    prioritizeAnalyzerJob(job);
+    return false;
+  }
+  if (job !== 'pick-time-grid' && pickTimeGridWaiting) return false;
   active = job;
+  if (job === 'pick-time-grid') pickTimeGridWaiting = false;
   return true;
 }
 
@@ -14,4 +20,16 @@ export function releaseAnalyzerJob(job: AnalyzerJob): void {
 
 export function analyzerJobActive(job: AnalyzerJob): boolean {
   return active === job;
+}
+
+export function cancelAnalyzerJobWait(job: AnalyzerJob): void {
+  if (job === 'pick-time-grid') pickTimeGridWaiting = false;
+}
+
+export function analyzerJobWaiting(job: AnalyzerJob): boolean {
+  return job === 'pick-time-grid' && pickTimeGridWaiting;
+}
+
+export function prioritizeAnalyzerJob(job: AnalyzerJob): void {
+  if (job === 'pick-time-grid' && active !== 'pick-time-grid') pickTimeGridWaiting = true;
 }

@@ -16,15 +16,23 @@ const number = new Intl.NumberFormat();
 type Status = {
   enabled: boolean;
   paused: boolean;
+  prepareCues: boolean;
   pickTimeDevice: 'cpu' | 'gpu';
   counts: { total: number; whole: number; legacy: number } | null;
   job: {
+    kind: 'beat-grid' | 'stem-beats-selection';
     status: 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
     total: number;
     ready: number;
     sparse: number;
     skipped: number;
     failed: number;
+    prepareCues: boolean;
+    cuesPrepared: number;
+    noCues: number;
+    cueSkipped: number;
+    cueFailed: number;
+    cueError: string | null;
     waiting: boolean;
     paused: boolean;
     device: 'cpu' | 'gpu' | null;
@@ -94,6 +102,7 @@ export function BeatGridRow({ openAdvanced, busy, analysisOff }: { openAdvanced:
         <p>{help}</p>
         <p>
           {data && !data.enabled ? 'Using Legacy grids. ' : analysisOff ? 'Analyzer unavailable. ' : data?.paused ? 'Automatic preparation paused. ' : ''}
+          {data?.prepareCues && 'New Style is on, so eligible tracks also get Stem Beats cues during this run. '}
           {data?.enabled && (running ? 'Pause lets the current backfill track finish. ' : 'Pause stops automatic preparation. Saved grids stay in use. ')}
           <a className="font-bold text-vermilion underline underline-offset-2" href={settingsHref('library', 'beat-grids')}>
             Manage beat grids in Advanced settings →
@@ -127,12 +136,14 @@ function BeatGridProgress({ job, onPause, onCancel, pending }: {
         <b>{job.status === 'running' && job.paused ? (job.waiting ? 'Backfill paused' : 'Pausing after this track') :
           job.status === 'running' && job.waiting ? 'Waiting for quiet time or library maintenance' :
           job.status === 'cancelling' ? 'Cancelling after this track' :
-            job.status === 'running' ? (job.total ? 'Preparing beat grids' : 'Finding eligible tracks') :
+          job.status === 'running' ? (job.total ? (job.kind === 'stem-beats-selection' ? 'Preparing selected Stem Beats tracks' : job.prepareCues ? 'Preparing beat grids and Stem Beats cues' : 'Preparing beat grids') : 'Finding eligible tracks') :
               job.status === 'complete' ? 'Beat grid run complete' :
                 job.status === 'cancelled' ? 'Beat grid run cancelled' : 'Beat grid run failed'}</b>
         <span>{finished} / {job.total} · {job.ready} ready · {job.sparse} no usable grid · {job.skipped} skipped · {job.failed} failed</span>
+        {job.prepareCues && <span>Stem Beats: {job.cuesPrepared} cue-ready · {job.noCues} no cues · {job.cueSkipped} not eligible · {job.cueFailed} failed</span>}
         {job.device && <span>Last measured on {job.device === 'gpu' ? 'CUDA' : 'CPU'}</span>}
         {job.fallbackReason && <span>CPU fallback · {job.fallbackReason}</span>}
+        {job.cueError && <span>Stem Beats cue preparation paused · {job.cueError}</span>}
         {job.error && <span>{job.error}</span>}
       </div>
       {job.status === 'running' && (
@@ -165,18 +176,19 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
   return (
     <div className={`flex flex-col gap-3 text-[12px] text-ink${onDone ? ' p-3 sm:p-5' : ''}`}>
       {fixedRefresh === undefined && <p className="text-muted">{help}</p>}
-      {chooseMode && data && (
+      {chooseMode && data && !data.enabled && (
         <div className="lib-batch self-start">
           <label htmlFor="beat-grid-style">Grid style</label>
-          <select id="beat-grid-style" value={data.enabled ? 'whole' : 'legacy'} disabled={action.isPending}
-            onChange={e => action.mutate({ method: 'PATCH', body: { enabled: e.target.value === 'whole' } })}>
+          <select id="beat-grid-style" value="legacy" disabled={action.isPending}
+            onChange={e => { if (e.target.value === 'whole') action.mutate({ method: 'PATCH', body: { enabled: true } }); }}>
             <option value="legacy">Legacy</option>
-            <option value="whole">Whole-track (Beat This)</option>
+            <option value="whole">Whole-track (Beat This; one-way)</option>
           </select>
         </div>
       )}
+      {chooseMode && data?.enabled && <p role="status">Whole-track Beat This grids are active. This opt-in cannot be reversed.</p>}
       {data && !data.enabled && <p>
-        Legacy grids are active. Choose Whole-track to opt in.
+        Legacy grids are active. Choosing Whole-track is permanent; this station cannot switch back afterward.
         {!chooseMode && <> <a className="font-bold text-vermilion underline" href={settingsHref('library', 'beat-grids')}>Open Advanced settings</a>.</>}
       </p>}
       {analysisOff && <p>

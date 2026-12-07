@@ -48,6 +48,10 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
       minGapMs: String(v.silenceTrim?.minGapMs ?? 1500),
     },
     transitions: {
+      stemsEnabled: v.transitions?.stemsEnabled !== false,
+      stemsStyle: v.transitions?.stemsStyle === 'new-style' ? 'new-style' : 'legacy',
+      newStyleStemBlends: v.transitions?.newStyleStemBlends === true,
+      newStyleStemBeats: v.transitions?.newStyleStemBeats === true,
       pairDrain: v.transitions?.pairDrain ?? true,
       stemBlends: v.transitions?.stemBlends ?? false,
       pickTimeStems: v.transitions?.pickTimeStems === true,

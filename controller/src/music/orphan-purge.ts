@@ -227,7 +227,7 @@ async function readsAsStems(dir: string): Promise<boolean> {
  */
 async function walkCacheRoot(root: string, known: ReadonlySet<string>, now: number, inFlightMs: number) {
   const names = (await readdir(root, { withFileTypes: true }))
-    .filter(e => e.isDirectory() && !e.name.startsWith('.'))
+    .filter(e => e.isDirectory() && !e.name.startsWith('.') && !stemCache.STEM_FEATURE_DIRS.has(e.name))
     .map(e => e.name);
   const kept = names.filter(name => known.has(name));
   const unknown = names.filter(name => !known.has(name));

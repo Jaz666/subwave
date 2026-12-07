@@ -1,0 +1,179 @@
+'use client';
+
+import Link from 'next/link';
+import { useState } from 'react';
+import { AudioLines, Disc3, Settings2, type LucideIcon } from 'lucide-react';
+import { adminJson, useAdminQuery } from '../../lib/admin-query';
+import { useAdminAuth } from '../../lib/adminAuth';
+import { Button } from '../ui/button';
+import { settingsHref } from './settings/settings-link';
+import { settingsKeys } from './settings/queries';
+import StemBeatsCueReadyList, { type StemBeatsCandidate } from './StemBeatsCueReadyList';
+import { MixingDeskStatusIcon } from './stems/MixingDeskStatusIcon';
+
+type SettingsResponse = {
+  values?: {
+    transitions?: {
+      stemsEnabled?: boolean;
+      stemsStyle?: 'legacy' | 'new-style';
+      newStyleStemBeats?: boolean;
+      newStyleStemBlends?: boolean;
+    };
+    audio?: { wholeTrackBeatGrids?: boolean | null };
+  };
+};
+
+type Job = {
+  kind: 'beat-grid' | 'stem-beats-selection';
+  status: 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
+  total: number;
+  ready: number;
+  sparse: number;
+  skipped: number;
+  failed: number;
+  prepareCues: boolean;
+  cuesPrepared: number;
+  noCues: number;
+  cueSkipped: number;
+  cueFailed: number;
+  cueError: string | null;
+  waiting: boolean;
+  paused: boolean;
+  device: 'cpu' | 'gpu' | null;
+  fallbackReason: string | null;
+  error: string | null;
+};
+
+type BeatGridStatus = { enabled: boolean; prepareCues: boolean; job: Job | null };
+
+export default function StemsPage() {
+  const { adminFetch, hydrated, needsAuth } = useAdminAuth();
+  const ready = hydrated && !needsAuth;
+  const settings = useAdminQuery<SettingsResponse>({
+    key: settingsKeys.detail(), adminFetch, enabled: ready, refetchInterval: 10_000,
+    request: (fetcher, signal) => adminJson(fetcher, '/settings', undefined, signal), toastOnError: false,
+  });
+  const transitions = settings.data?.values?.transitions;
+  const stemsOn = transitions?.stemsEnabled !== false;
+  const newStyle = transitions?.stemsStyle === 'new-style';
+  const beatsOn = transitions?.newStyleStemBeats === true;
+  const stemsSettingsUrl = settingsHref('stems', 'stems');
+  const grids = useAdminQuery<BeatGridStatus>({
+    key: ['library', 'beat-grids'], adminFetch, enabled: ready,
+    refetchInterval: query => {
+      const status = query.state.data?.job?.status;
+      return status === 'running' || status === 'cancelling' ? 1_500 : 15_000;
+    },
+    request: (fetcher, signal) => adminJson(fetcher, '/library/beat-grids', undefined, signal), toastOnError: false,
+  });
+  const candidates = useAdminQuery<{ tracks: StemBeatsCandidate[] }>({
+    key: ['library', 'stem-beats', 'candidates'], adminFetch, enabled: ready && stemsOn && newStyle && beatsOn,
+    refetchInterval: 30_000,
+    request: (fetcher, signal) => adminJson(fetcher, '/library/stem-beats/candidates', undefined, signal), toastOnError: false,
+  });
+  const activeJob = grids.data?.job;
+  const jobRunning = activeJob?.status === 'running' || activeJob?.status === 'cancelling';
+  const candidateRows = candidates.data?.tracks ?? [];
+  const scannedRows = candidateRows.filter(item => item.scanned);
+  const incomingRows = scannedRows.filter(item => item.incomingReady).length;
+  const outgoingRows = scannedRows.filter(item => item.outgoingReady).length;
+  const bothRows = scannedRows.filter(item => item.incomingReady && item.outgoingReady).length;
+  const noCueRows = scannedRows.length - scannedRows.filter(item => item.incomingReady || item.outgoingReady).length;
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState('');
+
+  const refreshAfterSelection = async () => {
+    await Promise.all([grids.refetch(), candidates.refetch()]);
+  };
+  const cancelJob = async () => {
+    setCancelBusy(true);
+    setCancelError('');
+    try {
+      await adminJson(adminFetch, '/library/beat-grids/cancel', { method: 'POST' });
+      await grids.refetch();
+    } catch (reason) {
+      setCancelError(reason instanceof Error ? reason.message : 'The job could not be cancelled.');
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
+  if (!ready || settings.isPending) return null;
+
+  return <div className="grid min-w-0 gap-5">
+    <header className="max-w-3xl">
+      <h1 className="font-display text-3xl font-bold text-ink">Stems</h1>
+      <p className="mt-2 text-sm leading-relaxed text-muted">Blend instruments between compatible songs or bring suitable songs together on the beat. If a pairing doesn’t suit stems, the usual transition plays.</p>
+    </header>
+
+    {!stemsOn ? <section className="grid gap-4 border border-ink p-4 sm:grid-cols-[1fr_auto] sm:items-center" aria-labelledby="stems-off-title">
+      <div>
+        <h2 id="stems-off-title" className="font-display text-xl font-bold">Stems are off</h2>
+        <p className="mt-1 text-sm text-muted">Turn them on to use instrument blends and beat-matched transitions.</p>
+      </div>
+      <Button asChild className="min-h-11"><Link href={stemsSettingsUrl}><Settings2 size={16} />Open Stems settings</Link></Button>
+      <FeatureLine icon={AudioLines} title="Stem Blend" description="Carries instruments from one song into another." />
+      <FeatureLine icon={Disc3} title="Stem Beats" description="Matches compatible songs on the beat." />
+    </section> : !newStyle ? <section className="grid gap-3 border border-ink p-4 sm:grid-cols-[1fr_auto] sm:items-center">
+      <div>
+        <h2 className="font-display text-xl font-bold">Legacy Stems are active</h2>
+        <p className="mt-1 text-sm text-muted">Legacy keeps the upstream stem options and behavior.</p>
+      </div>
+      <Button asChild variant="outline" className="min-h-11"><Link href={stemsSettingsUrl}>Open Stems settings</Link></Button>
+    </section> : <div className="grid gap-4">
+      <section className="grid gap-3 border border-ink p-4" aria-labelledby="stem-beats-title">
+        <div className="flex min-w-0 items-start gap-3">
+          <MixingDeskStatusIcon icon={Disc3} label={`Stem Beats ${beatsOn ? 'on' : 'off'}`} state={beatsOn ? 'suitable' : 'unavailable'} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <h2 id="stem-beats-title" className="font-display text-xl font-bold">Stem Beats</h2>
+              <span className="text-xs text-muted">{beatsOn ? 'On' : 'Off'}</span>
+            </div>
+            <p className="mt-1 text-sm text-muted">Lines up compatible songs on the beat. Cue preparation reuses the whole-track Beat This grid; stem extraction waits until a suitable pair is picked.</p>
+          </div>
+        </div>
+
+        {!beatsOn ? <p className="text-sm text-muted">Turn on Stem Beats in <Link className="underline underline-offset-4" href={stemsSettingsUrl}>Stems settings</Link> to prepare cues.</p> : <>
+          {grids.isError && <p role="alert" className="text-sm text-destructive">Beat Grid job status is unavailable.</p>}
+          {grids.data && !grids.data.enabled && <p className="text-sm text-muted">Enable whole-track Beat This grids in Library Tagging before preparing Stem Beats cues.</p>}
+          {grids.data?.prepareCues && <p className="text-xs text-muted">Library Tagging’s Beat Grid run also fills missing Stem Beats cues for eligible tracks.</p>}
+          {!candidates.isError && !candidates.isPending && <p className="text-xs text-muted" aria-live="polite">
+            {scannedRows.length.toLocaleString()} of {candidateRows.length.toLocaleString()} eligible tracks scanned · {incomingRows.toLocaleString()} incoming · {outgoingRows.toLocaleString()} outgoing · {bothRows.toLocaleString()} with both · {noCueRows.toLocaleString()} with no cues
+          </p>}
+          {activeJob && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border border-ink/25 px-3 py-2 text-xs text-muted" role="status">
+            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? 'Last grid job complete' : activeJob.status === 'cancelled' ? 'Last grid job cancelled' : 'Last grid job failed'}</span>
+            <span>{activeJob.ready + activeJob.sparse + activeJob.skipped + activeJob.failed} / {activeJob.total} · {activeJob.ready} ready · {activeJob.sparse} sparse · {activeJob.skipped} skipped · {activeJob.failed} failed</span>
+            {activeJob.prepareCues && <span>{activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} not eligible · {activeJob.cueFailed} cue failures</span>}
+            {activeJob.device && <span>Last grid on {activeJob.device === 'gpu' ? 'CUDA' : 'CPU'}</span>}
+            {activeJob.cueError && <span>Stem Beats cue preparation paused: {activeJob.cueError}</span>}
+            {activeJob.error && <span>{activeJob.error}</span>}
+            {jobRunning && <Button variant="outline" size="sm" disabled={cancelBusy || activeJob.status === 'cancelling'} onClick={() => void cancelJob()}>
+              {cancelBusy ? 'Cancelling…' : 'Cancel job'}
+            </Button>}
+          </div>}
+          {cancelError && <p role="alert" className="text-sm text-destructive">{cancelError}</p>}
+          <StemBeatsCueReadyList tracks={candidateRows} loading={candidates.isPending} error={candidates.isError}
+            scanDisabled={!grids.data?.enabled || jobRunning} adminFetch={adminFetch} onScanned={refreshAfterSelection} />
+        </>}
+        {settings.isError && <p role="alert" className="text-sm text-destructive">Stem settings are unavailable.</p>}
+      </section>
+    </div>}
+  </div>;
+}
+
+function FeatureLine({ icon, title, description, status, state = 'unknown' }: {
+  icon: LucideIcon;
+  title: string;
+  description: string;
+  status?: string;
+  state?: 'ready' | 'unavailable' | 'suitable' | 'verified' | 'unknown';
+}) {
+  return <div className="flex min-w-0 items-center gap-3 border-t border-ink/30 pt-3">
+    <MixingDeskStatusIcon icon={icon} label={`${title}: ${status ?? 'available'}`} state={state} />
+    <div className="min-w-0 flex-1 sm:flex sm:items-baseline sm:gap-3">
+      <h3 className="text-sm font-bold text-ink">{title}</h3>
+      <p className="text-xs text-muted">{description}</p>
+    </div>
+    {status && <span className="text-xs text-muted">{status}</span>}
+  </div>;
+}

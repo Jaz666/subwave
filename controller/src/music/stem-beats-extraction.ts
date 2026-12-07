@@ -1,9 +1,9 @@
-import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { config } from '../config.js';
 import { beatGridSourceSchema } from '../schemas/beat-grid.js';
 import { requestStemBeatsWindow, type StemBeatsWindowRequest } from './analyzer.js';
+import * as stemCache from './stem-cache.js';
 import { STEM_NAMES } from './stem-cache.js';
 import type { planStemBeatsPair } from './stem-beats-pair.js';
 import { cachedStemBeatsCues } from './whole-beat-grid.js';
@@ -17,8 +17,55 @@ const WindowEvidence = z.object({
   model: z.string().min(1),
   source: beatGridSourceSchema,
 });
+export type StemBeatsWindowEvidence = z.infer<typeof WindowEvidence> & { directory: string };
+export type StemBeatsPreview = {
+  directory: string;
+  outgoingTrackId: string;
+  incomingTrackId: string;
+  outgoing: StemBeatsWindowEvidence;
+  incoming: StemBeatsWindowEvidence;
+};
 
 let extracting = false;
+const PREVIEW_MARKER = '.stem-beats-preview.json';
+export const STEM_BEATS_PREVIEW_RETENTION_MS = 30 * 60_000;
+const activeDirectories = new Set<string>();
+
+async function ensureRealPath(pathname: string): Promise<void> {
+  const parsed = path.parse(pathname);
+  let current = parsed.root;
+  for (const segment of pathname.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    const info = await lstat(current).catch(() => null);
+    if (info?.isSymbolicLink() || (info && !info.isDirectory())) throw new Error('Stem Beats work path is not a real directory.');
+    if (!info) await mkdir(current).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    });
+  }
+}
+
+async function sweepExpired(root: string): Promise<void> {
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('.pick-')) continue;
+    const directory = path.join(root, entry.name);
+    if (activeDirectories.has(directory)) continue;
+    let expiresAt = 0;
+    try { expiresAt = Number((JSON.parse(await readFile(path.join(directory, PREVIEW_MARKER), 'utf8')) as { expiresAt?: unknown }).expiresAt); }
+    catch { /* incomplete or unmarked work is stale */ }
+    if (Number.isFinite(expiresAt) && expiresAt > Date.now()) continue;
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function removeOlderPreviews(root: string, keep: string): Promise<void> {
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('.pick-')) continue;
+    const directory = path.join(root, entry.name);
+    if (directory === keep || activeDirectories.has(directory)) continue;
+    const retained = await stat(path.join(directory, PREVIEW_MARKER)).then(() => true, () => false);
+    if (retained) await rm(directory, { recursive: true, force: true });
+  }
+}
 
 /** Keep both windows available for the caller's work, then release the workspace. */
 export async function withStemBeatsWindows<T>(
@@ -28,14 +75,21 @@ export async function withStemBeatsWindows<T>(
     outgoing: z.infer<typeof WindowEvidence> & { directory: string };
     incoming: z.infer<typeof WindowEvidence> & { directory: string };
   }) => Promise<T>,
+  options: { retainOnSuccess?: boolean } = {},
 ): Promise<T> {
   if (extracting) throw new Error('A Stem Beats extraction is already running.');
   extracting = true;
   let directory: string | undefined;
+  let retained = false;
   try {
-    const parent = path.join(config.stateDir, 'tmp');
-    await mkdir(parent, { recursive: true });
-    directory = await mkdtemp(path.join(parent, 'stembeats-'));
+    const rootStatus = await stemCache.stemsRootStatus({ prepare: true });
+    if (!rootStatus.online) throw new Error(rootStatus.message ?? 'The stems folder is unavailable.');
+    const parent = path.join(stemCache.stemsRoot(), 'stembeats', 'pick-time');
+    await ensureRealPath(parent);
+    await chmod(parent, 0o777).catch(() => {});
+    await sweepExpired(parent);
+    directory = await mkdtemp(path.join(parent, '.pick-'));
+    activeDirectories.add(directory);
     await chmod(directory, 0o777);
     await writeFile(path.join(directory, '.subwave-stembeats'), '', { flag: 'wx' });
     const tail = path.join(directory, 'tail');
@@ -63,6 +117,7 @@ export async function withStemBeatsWindows<T>(
       }
       const files = await Promise.all(STEM_NAMES.map(name => stat(path.join(request.destination, `${request.side}-${name}.flac`))));
       if (files.some(file => !file.isFile() || file.size === 0)) throw new Error('A Stem Beats stem file is incomplete.');
+      await writeFile(path.join(request.destination, `${request.side}-stem-beats.json`), JSON.stringify(evidence), { flag: 'wx' });
       return { ...evidence, directory: request.destination };
     };
 
@@ -81,10 +136,24 @@ export async function withStemBeatsWindows<T>(
       || cachedStemBeatsCues(plan.incoming.trackId)?.revision !== plan.incoming.revision) {
       throw new Error('The Stem Beats extraction plan changed or expired while processing.');
     }
-    return await use({ outgoing, incoming });
+    const result = await use({ outgoing, incoming });
+    if (options.retainOnSuccess) {
+      try {
+        await removeOlderPreviews(parent, directory);
+        const expiresAt = Date.now() + STEM_BEATS_PREVIEW_RETENTION_MS;
+        await writeFile(path.join(directory, PREVIEW_MARKER), JSON.stringify({ expiresAt }), { mode: 0o666 });
+        const timer = setTimeout(() => { void rm(directory!, { recursive: true, force: true }); }, STEM_BEATS_PREVIEW_RETENTION_MS);
+        timer.unref();
+        retained = true;
+      } catch { /* preview retention is optional; a valid rendered transition still airs */ }
+    }
+    return result;
   } finally {
     try {
-      if (directory) await rm(directory, { recursive: true, force: true });
+      if (directory) {
+        activeDirectories.delete(directory);
+        if (!retained) await rm(directory, { recursive: true, force: true });
+      }
     } finally {
       extracting = false;
     }
