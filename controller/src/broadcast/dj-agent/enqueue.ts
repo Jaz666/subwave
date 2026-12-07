@@ -19,7 +19,7 @@ import { introMsOf } from './runs.js';
 import { releaseExtendedSleeveNoteReservation } from '../../sleeve-notes/link-selection.js';
 import * as subFlows from '../../music/sub-flow.js';
 import { discardFlow } from '../../music/sub-flow-playback.js';
-import { flowForPrompt } from '../../music/sub-flow-selection.js';
+import { flowForPrompt, type FlowSelection } from '../../music/sub-flow-selection.js';
 import { flowPlaybackStatus } from '../liquidsoap-control.js';
 import { VOCAL_RUNWAY_FLOOR_MS } from '../vocal-runway.js';
 import { previewedShowHandover } from '../../context.js';
@@ -46,7 +46,7 @@ export async function generatePickLink(
     let sleeveClaimUseId: string | null = null;
     const generated = await generate({
       ...args,
-      flow: flowForPrompt((args.current as Track | undefined)?.subFlow),
+      flow: flowForPrompt((args.current as { subFlow?: FlowSelection } | undefined)?.subFlow),
       ...(suppressExtendedSleeveNote ? { suppressExtendedSleeveNote: true } : {}),
       persona: introPersona,
       onSleeveNoteUse: (id: string) => { sleeveClaimUseId = id; },

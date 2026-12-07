@@ -3638,7 +3638,6 @@ class Queue {
           if (kind === 'sleeve-notes') releaseSleeveNotesSegment(rendered[index]?.meta ?? {});
           this.log(err instanceof SpeechPublicationCancelled ? 'scheduler' : 'error', `Exchange line failed to air: ${(err as Error).message}`);
         },
-        onWriteError: err => this.log('error', `Exchange line failed to air: ${(err as Error).message}`),
       });
     } catch (err) {
       this.log('error', `Exchange failed to air: ${(err as Error).message}`);
@@ -3648,7 +3647,6 @@ class Queue {
       if (handoff) this.onSpoken(handoff, segments[index]);
       else if (kind === 'sleeve-notes') releaseSleeveNotesSegment(rendered[index]?.meta ?? {});
     }
-    for (const [index, handoff] of handoffs.entries()) if (handoff) this.onSpoken(handoff, segments[index]);
     if (droppedForHandoff) return { accepted: false, reason: 'boundary-taken' };
     webhooks.notify('dj.say', { text: rendered.map(line => `${line.persona?.name || 'DJ'}: ${line.text}`).join('\n'), kind });
     return { accepted: true };
