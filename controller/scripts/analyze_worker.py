@@ -1704,8 +1704,6 @@ def extract_window_by_count(src, offset_s, length_s):
                 kept.append(data[lo:hi])
             pos += len(data)
         # The window is in hand: the rest of the file is not needed.
-        proc.kill()
-        proc.wait()
         with wave.open(dest, "wb") as w:
             w.setnchannels(2)
             w.setsampwidth(2)
@@ -1724,6 +1722,8 @@ def extract_window_by_count(src, offset_s, length_s):
             proc.kill()
         except OSError:
             pass
+        proc.stdout.close()
+        proc.wait()
 
 
 # Lazily loaded, at most once. None means "no embeddings this run" — either
@@ -4645,11 +4645,77 @@ def whole_beat_grid_facet(librosa, req, name):
         _remove_owned_download(owned, path)
 
 
+def stem_beats_window_facet(librosa, req):
+    """Separate a source-bound, sample-exact window into a private workspace."""
+    import numpy as np
+    import soundfile as sf
+
+    window = req.get("stem_beats_window")
+    if not isinstance(window, dict):
+        return _failed("missing Stem Beats window")
+    side, start, end = (window.get(k) for k in ("side", "startSample", "endSample"))
+    source = window.get("source")
+    destination = window.get("destination")
+    if (side not in ("head", "tail") or type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= 1200 * DEMUCS_SR or end - start > 120 * DEMUCS_SR
+            or not isinstance(source, dict) or source.get("complete") is not True
+            or not isinstance(destination, str) or not os.path.isabs(destination)
+            or os.path.basename(destination) != side):
+        return _failed("invalid Stem Beats window")
+    marker = os.path.join(os.path.dirname(destination), ".subwave-stembeats")
+    if not os.path.isfile(marker) or not os.path.isdir(destination):
+        return _failed("Stem Beats workspace is unavailable to the analyzer")
+
+    owned = False
+    path = None
+    try:
+        if req.get("path") and req.get("complete") is True:
+            path = req["path"]
+        elif req.get("url"):
+            path, owned = fetch_audio(req["url"], whole=True)
+        else:
+            return _failed("Stem Beats requires a complete recording")
+        if source_fingerprint(path, True) != source:
+            return _failed("Stem Beats source differs from the planned recording")
+        counted = extract_window_by_count(path, start / DEMUCS_SR, (end - start) / DEMUCS_SR)
+        try:
+            audio, sr = load_audio(librosa, counted, sr=DEMUCS_SR, mono=False)
+        finally:
+            os.remove(counted)
+        if sr != DEMUCS_SR or np.shape(audio) != (2, end - start):
+            return _failed("decoded Stem Beats window is incomplete")
+        detector = get_vocal_detector(force=True)
+        if detector is None:
+            return _unavailable("Demucs unavailable")
+        stems = detector.separate(audio)
+        if set(stems) != {"drums", "bass", "other", "vocals"} or any(
+                np.shape(data) != np.shape(audio) or not np.isfinite(data).all() for data in stems.values()):
+            return _failed("invalid Stem Beats separation output")
+        if not owned and source_fingerprint(path, True) != source:
+            return _failed("Stem Beats source changed during separation")
+        if not os.path.isfile(marker):
+            return _failed("Stem Beats workspace was released")
+        for name, data in stems.items():
+            # A timed-out caller may have removed the workspace. Never recreate it.
+            with shared_output(os.path.join(destination, f"{side}-{name}.flac")) as tmp:
+                sf.write(tmp, data.T, DEMUCS_SR, subtype="PCM_16", format="FLAC")
+        return _ok({"stem_beats_window": {
+            "side": side, "startSample": start, "endSample": end, "source": source,
+            "sampleRate": DEMUCS_SR, "model": DEMUCS_MODEL,
+        }})
+    except Exception as exc:  # noqa: BLE001 — optional preparation may fail independently
+        return _failed(exc)
+    finally:
+        _remove_owned_download(owned, path)
+
+
 def analyze_facet_request(librosa, req):
     """The worker's facet entry point: parse, open the source, compute, close.
     Raises FacetRequestError for a malformed request. Fetch / source-open
     failures fail the request; window failures stay inside their facets."""
     requested = req.get("facets")
+    if requested == ["stem_beats_window"]:
+        return {"facets": {"stem_beats_window": stem_beats_window_facet(librosa, req)}}
     if requested in (["beat_grid"], ["beat_grid_source"], ["stem_beats_cues"]):
         name = requested[0]
         return {"facets": {name: whole_beat_grid_facet(librosa, req, name)}}

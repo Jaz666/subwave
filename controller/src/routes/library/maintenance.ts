@@ -28,6 +28,7 @@ import { validateBodyAsync } from '../../middleware/validate.js';
 import { manualTagSchema, originalYearSchema } from '../../schemas/library.js';
 import type { z } from 'zod';
 import { parseIntSafe, encodeCursor, decodeCursor } from './params.js';
+import { withStemBeatsWindows } from '../../music/stem-beats-extraction.js';
 import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
 import { prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
 import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
@@ -122,6 +123,25 @@ router.post('/library/track/:id/stem-beats-cues', requireAdmin, async (req, res)
 router.get('/library/track/:id/stem-beats-pair/:incomingId', requireAdmin, async (req, res) => {
   await blocklist.load();
   return res.json(planStemBeatsPair(String(req.params.id), String(req.params.incomingId)));
+});
+
+// Exercise the exact windows before the live renderer consumes them.
+router.post('/library/track/:id/stem-beats-pair/:incomingId/extract', requireAdmin, async (req, res) => {
+  await blocklist.load();
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    const result = await withStemBeatsWindows(plan, Date.now() + 240_000,
+      async ({ outgoing, incoming }) => ({
+        outcome: 'extracted',
+        outgoingSamples: outgoing.endSample - outgoing.startSample,
+        incomingSamples: incoming.endSample - incoming.startSample,
+        model: outgoing.model,
+      }));
+    return res.json(result);
+  } catch (error) {
+    return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+  }
 });
 
 // `cursor` is an opaque base64 of `albumOffset:songIndexInAlbum`; nextCursor is

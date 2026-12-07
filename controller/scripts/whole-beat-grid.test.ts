@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,6 +52,13 @@ const sidecar = createServer(async (req, res) => {
   }
   if (facet === 'beat_grid') lastGridOptIn = payload.whole_beat_grid_opt_in;
   const answer = (data: object) => send({ ok: true, facets: { [facet]: { status: 'ok', data } } });
+  if (facet === 'stem_beats_window') {
+    const { destination, ...window } = payload.stem_beats_window;
+    for (const name of ['drums', 'bass', 'other', 'vocals']) {
+      await writeFile(join(destination, `${window.side}-${name}.flac`), 'fixture');
+    }
+    return answer({ stem_beats_window: { ...window, sampleRate: 44100, model: 'htdemucs' } });
+  }
   if (facet === 'stem_beats_cues') {
     cueRequests++;
     assert.equal(payload.stem_beats_grid.source.sha256, current.sha256);
@@ -531,7 +538,7 @@ test('Stem Beats pair planning chooses source-matched cues and bounded split-tem
       putGrid.run(id, 'current', JSON.stringify(playbackGrid));
     }
     putCues.run(outId, 'current', JSON.stringify({
-      outgoing: [{ ...cue, sourceSeconds: 90, phraseEndSeconds: 120, bpm: 120, reason: 'ending' }],
+      outgoing: [{ ...cue, sourceSeconds: 90, phraseEndSeconds: playbackGrid.durationMs / 1000, bpm: 120, reason: 'ending' }],
       incoming: [],
     }));
     const incoming = (bpm: number, sourceSeconds: number) => JSON.stringify({
@@ -551,6 +558,18 @@ test('Stem Beats pair planning chooses source-matched cues and bounded split-tem
     assert.equal(proposal.incoming.revision, 'current');
     assert.deepEqual(proposal.outgoing.source, playbackGrid.source);
     assert.ok(proposal.timing.clipFrames <= 120 * 44100);
+    const { withStemBeatsWindows } = await import('../src/music/stem-beats-extraction.js');
+    const directory = await withStemBeatsWindows(proposal, Date.now() + 5000, async ({ outgoing, incoming }) => {
+      assert.equal(outgoing.startSample, proposal.timing.outgoingStartSample);
+      assert.ok(outgoing.endSample / 44.1 < playbackGrid.durationMs);
+      assert.equal(incoming.endSample, proposal.timing.incomingResumeSample);
+      await access(join(incoming.directory, 'head-vocals.flac'));
+      return incoming.directory;
+    });
+    await assert.rejects(access(directory), { code: 'ENOENT' });
+    sql.prepare("UPDATE whole_track_beat_grids SET revision = 'changed' WHERE track_id = ?").run(inId);
+    await assert.rejects(withStemBeatsWindows(proposal, Date.now() + 5000, async () => {}), /plan is stale/);
+
   } finally {
     await settings.update({ audio: { wholeTrackBeatGrids: originalMode ?? false } });
   }

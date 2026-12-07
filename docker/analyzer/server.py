@@ -813,6 +813,7 @@ class AnalyzeRequest(BaseModel):
     beat_grid_device: Literal["auto", "cpu", "gpu"] | None = None
     whole_beat_grid_opt_in: bool = False
     stem_beats_grid: dict[str, Any] | None = None
+    stem_beats_window: dict[str, Any] | None = None
     # Facet requests only: a tail measured without the vocal/stems facets also
     # carries the outro's vocal ranges (Demucs on the tail window only).
     tail_vocals: bool = False
@@ -883,6 +884,8 @@ async def analyze(req: AnalyzeRequest):
             payload["beat_grid_source"] = req.beat_grid_source
         if facets == ["beat_grid"] and req.beat_grid_device is not None:
             payload["beat_grid_device"] = req.beat_grid_device
+        if facets == ["stem_beats_window"] and req.stem_beats_window is not None:
+            payload["stem_beats_window"] = req.stem_beats_window
         if facets == ["stem_beats_cues"] and req.stem_beats_grid is not None:
             payload["stem_beats_grid"] = req.stem_beats_grid
         if facets in (["beat_grid"], ["beat_grid_source"], ["stem_beats_cues"]) and req.whole_beat_grid_opt_in:

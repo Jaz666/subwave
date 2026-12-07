@@ -310,6 +310,7 @@ interface WorkerMessage {
   facets?: Record<string, WorkerFacetAnswer>;
   whole_beat_grid?: unknown;
   stem_beats_cues?: unknown;
+  stem_beats_window?: unknown;
   beat_grid_source?: unknown;
   beat_grid_device?: 'cpu' | 'gpu';
   beat_grid_fallback_reason?: string | null;
@@ -1475,6 +1476,21 @@ export async function requestStemBeatsCues(songId: string, grid: WholeTrackBeatG
     whole_beat_grid_opt_in: true, stem_beats_grid: grid,
   });
   return result.facets?.stem_beats_cues;
+}
+
+export interface StemBeatsWindowRequest {
+  side: 'head' | 'tail';
+  startSample: number;
+  endSample: number;
+  source: BeatGridSource;
+  destination: string;
+}
+
+export async function requestStemBeatsWindow(songId: string, window: StemBeatsWindowRequest, timeoutMs: number) {
+  const result = await rawFacetRequest({
+    url: subsonic.getRawStreamUrl(songId), facets: ['stem_beats_window'], stem_beats_window: window,
+  }, timeoutMs);
+  return result.facets?.stem_beats_window;
 }
 
 // Facet request for one track. A pre-fetched `localPath` is preferred, with

@@ -12,7 +12,10 @@ export function planStemBeatsPair(outgoingId: string, incomingId: string) {
   const outCues = outgoing.cues.outgoing.filter(cue => cue.timingValidated !== false);
   const inCues = incoming.cues.incoming.filter(cue => cue.timingValidated !== false);
   if (!outCues.length || !inCues.length) return { outcome: 'no-cues' as const };
-  const outDuration = outgoing.grid.durationMs / 1000;
+  const outGridDuration = outgoing.grid.durationMs / 1000;
+  // Grid durations are rounded milliseconds. Use the last definite sample
+  // so a complete recording cannot fail extraction for a sub-ms EOF overrun.
+  const outDuration = (Math.floor((outgoing.grid.durationMs - 0.5) * 44.1) - 1) / 44_100;
   const inDuration = incoming.grid.durationMs / 1000;
   let tempoCompatible = false;
   const candidates = outCues.flatMap(outCue => inCues.flatMap(inCue => {
@@ -21,7 +24,10 @@ export function planStemBeatsPair(outgoingId: string, incomingId: string) {
     const modes: StemBeatsTempoMode[] = Math.abs(outCue.bpm / inCue.bpm - 1) < 0.0001
       ? ['incoming-only'] : ['split', 'incoming-only'];
     for (const mode of modes) {
-      const fitted = liveStemBeatsTiming(outCue, inCue, outDuration, inDuration, mode);
+      const phraseEnd = outCue.phraseEndSeconds;
+      const boundedCue = phraseEnd != null && phraseEnd <= outGridDuration + 0.001
+        ? { ...outCue, phraseEndSeconds: Math.min(phraseEnd, outDuration) } : outCue;
+      const fitted = liveStemBeatsTiming(boundedCue, inCue, outDuration, inDuration, mode);
       if (!fitted) continue;
       const rampStart = fitted.rampStartSeconds;
       if (rampStart != null) {
@@ -47,7 +53,7 @@ export function planStemBeatsPair(outgoingId: string, incomingId: string) {
   if (!outTrack || !inTrack || hitOf(outTrack) || hitOf(inTrack)) {
     return { outcome: 'unavailable' as const };
   }
-  const outKey = endingKeyFrom(outTrack.keyRanges, outDuration * 1000, outTrack.musicalKey);
+  const outKey = endingKeyFrom(outTrack.keyRanges, outgoing.grid.durationMs, outTrack.musicalKey);
   const inKey = openingKeyFrom(inTrack.keyRanges, inTrack.musicalKey);
   const style = parseCamelot(outKey) && parseCamelot(inKey)
     ? (keyCompat(outKey, inKey) > 0 ? 'long-blend' as const : 'drums-first' as const)
