@@ -136,6 +136,7 @@ import type { FadeRefusalReason, SkipRefusalReason } from '../schemas/dj.js';
 import * as fadePolicy from './fade-policy.js';
 import * as stemBlend from './stem-blend.js';
 import { gridTransitionPolicy } from './grid-transition-policy.js';
+import * as stemBeats from './stem-beats.js';
 import * as pickStems from './pick-stems.js';
 import type {
   DjLogEntry,
@@ -615,6 +616,7 @@ class Queue {
   _handoffGenerationTimer: NodeJS.Timeout | null = null;
   _lengthDropped = new WeakSet<QueueItem>();
   _renderBlend = stemBlend.maybeRenderBlend;
+  _renderStemBeats = stemBeats.maybeRenderStemBeats;
   _pickStems = pickStems.maybeSeparateAtPick;
   _preparedBlends = new WeakMap<QueueItem, { successor: QueueItem; track: NonNullable<QueueItem['stemBlend']>['originalExit'] }>();
   _introRenders = new IntroRenderTracker<QueueItem>(); // timed-out pre-renders stay reusable by airIntro
@@ -2706,8 +2708,16 @@ class Queue {
               // is baked into the clip, so the blend would air the very silence
               // the trim exists to remove.
               const inTrim = silenceTrim.resolveSilenceTrim(successor.track);
-              const blend = await this._renderBlend(
-                item.track, successor.track, this.remainingUntilItemAirs(item), {
+              const remainingSec = this.remainingUntilItemAirs(item);
+              const canRenderStemBeats = !cappedExit && boundaryCueSec == null
+                && trim.cueOutSec == null && inTrim.cueInSec == null;
+              const beats = canRenderStemBeats
+                ? await this._renderStemBeats(item.track, successor.track, remainingSec)
+                : null;
+              // Stem Beats is the first New Style attempt; Regular Stem Blend
+              // keeps its own eligibility and runs independently on a miss.
+              const blend = beats ?? await this._renderBlend(
+                item.track, successor.track, remainingSec, {
                   // A boundary cut is a capped exit as far as the blend is
                   // concerned — same veto, same reason: the clip describes a
                   // tail that will not air.
@@ -2736,14 +2746,15 @@ class Queue {
                 delete item.track.loop;
                 delete item.track.loopBar;
                 item.track.crossSec = stemBlend.CLIP_SEAM_CROSS_SEC;
-                item.stemBlend = { ...blend, originalExit: originalExit ? Object.fromEntries(
+                item.stemBlend = { ...blend, kind: beats ? 'stem-beats' : 'stem-blend', originalExit: originalExit ? Object.fromEntries(
                   STEM_BLEND_EXIT_KEYS.filter(key => key in originalExit)
                     .map(key => [key, originalExit[key]]),
                 ) : undefined };
                 item.cueOutSec = blend.outCueSec;
                 successor.stemSeam = true;
                 successor.stemCueInSec = blend.inCueSec;
-                this.log('mix', `stem blend armed: ${item.track.title} ✕ ${successor.track.title} (cut ${blend.outCueSec}s, cue-in ${blend.inCueSec}s, clip ${blend.clipSec}s)`);
+                const label = beats ? 'Stem Beats' : 'Stem Blend';
+                this.log('mix', `${label} armed: ${item.track.title} ✕ ${successor.track.title} (cut ${blend.outCueSec}s, cue-in ${blend.inCueSec}s, clip ${blend.clipSec}s)`);
                 if (previousBlend && previousBlend.clipPath !== blend.clipPath) {
                   await unlink(previousBlend.clipPath).catch(() => {});
                 }
@@ -7216,6 +7227,7 @@ class Queue {
       // pair drain, cleared if the clip is pulled with a cancel, so it's
       // definitive, not a prediction; absent = plain crossfade.
       stemSeam: i.stemSeam || undefined,
+      stemBeats: i.stemBlend?.kind === 'stem-beats' || undefined,
     });
     // Running-order timing. `duration` is the playable span in seconds,
     // the same measure as /now-playing's; `airsAt` is the upcoming item's

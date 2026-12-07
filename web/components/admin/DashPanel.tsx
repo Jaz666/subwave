@@ -624,10 +624,12 @@ export default function DashPanel() {
                           </span>
                         ) : t.stemSeam ? (
                           <span
-                            title="Arrives via a rendered blend mixed from cached stems"
+                            title={t.stemBeats
+                              ? 'Arrives via a beat-matched Stem Beats transition'
+                              : 'Arrives via a rendered Stem Blend transition'}
                             className="shrink-0 text-[8px] font-bold tracking-[0.14em] whitespace-nowrap text-vermilion/80 uppercase"
                           >
-                            Stem blend
+                            {t.stemBeats ? 'Stem Beats' : 'Stem Blend'}
                           </span>
                         ) : null}
                         {t.block && upcoming.findIndex(u => u.block?.id === t.block!.id) === i ? (

@@ -250,13 +250,15 @@ export interface QueueItem {
   // A streamed grid exit reserves the earlier cue until the mixer reports
   // whether it applied the proposal or used this original cutoff.
   gridExitBaselineSec?: number;
-  // Stem-blend seam (feature: stem-blend transitions). `stemBlend` rides the
+  // Rendered stem seam. `stemBlend` rides the
   // OUTGOING item: a rendered clip airs after it (written to next.txt right
   // behind its own URI). `stemSeam`/`stemCueInSec` ride the INCOMING item:
   // its entry-side effects are stripped at its own drain (the seam INTO it
   // is pre-rendered) and it cues in past the head the clip already played.
   stemBlend?: ClipSeamCues & {
     clipPath: string;
+    // Absent on saved Legacy Stem Blend queue snapshots.
+    kind?: 'stem-blend' | 'stem-beats';
     // Persist the provisional exit so restart recovery can undo it exactly.
     originalExit?: Pick<Track, 'washout' | 'washoutAuto' | 'washoutDelay' | 'loop' | 'loopBar' | 'crossSec'>;
   } | null;

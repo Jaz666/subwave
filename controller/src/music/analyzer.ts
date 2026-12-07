@@ -1494,8 +1494,8 @@ export async function requestStemBeatsWindow(songId: string, window: StemBeatsWi
   return result.facets?.stem_beats_window;
 }
 
-export async function requestStemBeatsAudition(request: Record<string, unknown>) {
-  const result = await rawFacetRequest({ facets: ['stem_beats_audition'], stem_beats_audition: request }, Date.now() + 120_000);
+export async function requestStemBeatsAudition(request: Record<string, unknown>, timeoutMs = 120_000) {
+  const result = await rawFacetRequest({ facets: ['stem_beats_audition'], stem_beats_audition: request }, Date.now() + timeoutMs);
   return result.facets?.stem_beats_audition;
 }
 

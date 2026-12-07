@@ -70,7 +70,8 @@ function projectItem(item: QueueItem, durationSec: number | null): Omit<SeamItem
     crossSec: num(t.crossSec),
     showFade: yes(t.showFade),
     stemSeam: yes(item.stemSeam),
-    stemBlend: item.stemBlend ? true : undefined,
+    stemBlend: item.stemBlend && item.stemBlend.kind !== 'stem-beats' ? true : undefined,
+    stemBeats: item.stemBlend?.kind === 'stem-beats' ? true : undefined,
     transitionAsk: ask,
     // applyMixTransition records an ask only on an AI pick (aiPicked).
     askedBy: ask && item.aiPicked ? 'dj' : undefined,

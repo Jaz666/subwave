@@ -83,6 +83,12 @@ def render(req):
         raise ValueError("Invalid outgoing Stem Beats window")
     outgoing = _read(out_spec["directory"], "tail", out_source)
     incoming = _read(in_spec["directory"], "head", resume)
+    out_gain = req.get("out_gain_db", 0)
+    in_gain = req.get("in_gain_db", 0)
+    if (not isinstance(out_gain, (int, float)) or not np.isfinite(out_gain) or not -120 <= out_gain <= 40
+            or not isinstance(in_gain, (int, float)) or not np.isfinite(in_gain) or not -120 <= in_gain <= 40):
+        raise ValueError("Invalid Stem Beats audition gain")
+    out_level, in_level = 10 ** (out_gain / 20), 10 ** (in_gain / 20)
     deadline = time.monotonic() + 90
     with tempfile.TemporaryDirectory(prefix="stembeats-render-") as temp:
         scratch = Path(temp)
@@ -136,8 +142,8 @@ def render(req):
         out_env[overlap_start:out_end] = np.cos(phase * np.pi / 2)
         in_env[entry:frames] = np.sin(np.clip((np.arange(frames - entry, dtype=np.float32) + entry - overlap_start) / span, 0, 1) * np.pi / 2)
         for name in STEMS:
-            mix[:, :out_end] += outgoing[name][:, :out_end] * out_env[:out_end]
-            mix[:, entry:] += warped_in[name] * in_env[entry:]
+            mix[:, :out_end] += outgoing[name][:, :out_end] * (out_level * out_env[:out_end])
+            mix[:, entry:] += warped_in[name] * (in_level * in_env[entry:])
         peak = float(np.max(np.abs(mix)))
         if not np.isfinite(mix).all() or peak < 1e-8:
             raise ValueError("Stem Beats audition contains no usable audio")
