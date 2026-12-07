@@ -16,7 +16,7 @@ import { envInt } from '../util/env.js';
 import { parseLoudnessCurve, type LoudnessCurve } from './loudness-curve.js';
 import { parseWholeLoudnessCurve, type WholeLoudnessCurve } from './whole-loudness-curve.js';
 import { getDb, trackFileSize } from './library-db.js';
-import { parseBeatGridProvenance, type BeatGridProvenance, type BeatGridSource } from '../schemas/beat-grid.js';
+import { parseBeatGridProvenance, type BeatGridProvenance, type BeatGridSource, type WholeTrackBeatGrid } from '../schemas/beat-grid.js';
 
 // A structural span over the track, in ms. Contiguous over the analysed
 // window; the first is the intro/leading section.
@@ -309,6 +309,7 @@ interface WorkerMessage {
   // Facet-shape answer.
   facets?: Record<string, WorkerFacetAnswer>;
   whole_beat_grid?: unknown;
+  stem_beats_cues?: unknown;
   beat_grid_source?: unknown;
   beat_grid_device?: 'cpu' | 'gpu';
   beat_grid_fallback_reason?: string | null;
@@ -1285,7 +1286,7 @@ const readsWholeFile = (body: Record<string, unknown>) =>
 // A placed tail window may be decoded from the stream URL (a capped copy cannot
 // reach it), so it needs the URL and the whole-file timeout too.
 const readsStream = (body: Record<string, unknown>) => readsWholeFile(body) || body.tail_window != null
-  || (Array.isArray(body.facets) && body.facets.some(f => f === 'beat_grid' || f === 'beat_grid_source'));
+  || (Array.isArray(body.facets) && body.facets.some(f => f === 'beat_grid' || f === 'beat_grid_source' || f === 'stem_beats_cues'));
 
 // THE deadline of an analyze request, flat or facet, local worker or sidecar.
 // One that may decode from the stream URL (readsStream: the whole-file facets,
@@ -1466,6 +1467,14 @@ export async function requestWholeBeatGrid(
     result = await rawFacetRequest({ ...body, path: undefined, complete: undefined, url: subsonic.getRawStreamUrl(songId) });
   }
   return result.facets?.[facet];
+}
+
+export async function requestStemBeatsCues(songId: string, grid: WholeTrackBeatGrid): Promise<WorkerFacetAnswer | undefined> {
+  const result = await rawFacetRequest({
+    url: subsonic.getRawStreamUrl(songId), facets: ['stem_beats_cues'],
+    whole_beat_grid_opt_in: true, stem_beats_grid: grid,
+  });
+  return result.facets?.stem_beats_cues;
 }
 
 // Facet request for one track. A pre-fetched `localPath` is preferred, with

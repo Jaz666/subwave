@@ -1,12 +1,13 @@
 // Verify the complete recording before reusing a grid during preparation and
 // before saving new evidence. Playback verifies against the resolved audio.
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { logEvent } from '../observability/events.js';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import * as settings from '../settings.js';
 import { beatGridSourceSchema, wholeTrackBeatGridSchema, type BeatGridSource, type WholeTrackBeatGrid } from '../schemas/beat-grid.js';
 import { envStr } from '../util/env.js';
-import { requestWholeBeatGrid, type BeatGridDevice } from './analyzer.js';
+import { requestStemBeatsCues, requestWholeBeatGrid, type BeatGridDevice } from './analyzer.js';
 import { analyzerJobActive, claimAnalyzerJob, releaseAnalyzerJob } from './analyzer-job-slot.js';
 import { getDb, getDbNonce, requireDb } from './library-db.js';
 import * as subsonic from './subsonic.js';
@@ -99,7 +100,7 @@ export function compactLegacyWholeBeatGridRows(afterRowId: number, throughRowId:
 }
 
 const sameSource = (a: BeatGridSource, b?: BeatGridSource) => !!b && a.sha256 === b.sha256 && a.bytes === b.bytes;
-const sourceChanged: Preparation = { outcome: 'conflict', reason: 'The recording or its library entry changed during preparation. Try again.' };
+const sourceChanged = { outcome: 'conflict' as const, reason: 'The recording or its library entry changed during preparation. Try again.' };
 let preparing = false;
 const backgroundRetries = new Map<string, { row: TrackSnapshot; dbNonce: string; after: number }>();
 
@@ -156,7 +157,7 @@ export async function prepareWholeBeatGrid(trackId: string, device: BeatGridDevi
   if (!wholeBeatGridEnabled()) {
     return { outcome: 'unavailable', reason: 'Beat This is off.' };
   }
-  if (preparing) return { outcome: 'conflict', reason: 'A beat grid is already being prepared.' };
+  if (preparing) return { outcome: 'conflict', reason: 'An analysis job is already preparing a grid or cues.' };
   const before = snapshot(trackId);
   if (!before) return { outcome: 'missing', reason: 'This track is not in the library.' };
   const dbNonce = getDbNonce();
@@ -206,6 +207,7 @@ export async function prepareWholeBeatGrid(trackId: string, device: BeatGridDevi
           status = excluded.status, source_bytes = excluded.source_bytes, model = excluded.model,
           model_sha256 = excluded.model_sha256, measured_at = excluded.measured_at`)
         .run(trackId, revision, gridBlob, grid.status, grid.source.bytes, grid.model, grid.modelSha256, measuredAt);
+      db.prepare('DELETE FROM stem_beats_cues WHERE track_id = ?').run(trackId);
       return true;
     }).immediate();
     const measuredDevice = answer.data?.beat_grid_device;
@@ -217,5 +219,91 @@ export async function prepareWholeBeatGrid(trackId: string, device: BeatGridDevi
     } : sourceChanged;
   } finally {
     preparing = false;
+  }
+}
+
+
+const stemBeatsCueSchema = z.object({
+  sourceSeconds: z.number().min(0).max(1200),
+  bpm: z.number().min(60).max(190),
+  strength: z.number().nonnegative(),
+  reason: z.enum(['opening', 'ending']),
+  barNumber: z.number().int().nonnegative().optional(),
+  timingSource: z.literal('fitted-grid'),
+  timingValidated: z.boolean().optional(),
+  phraseBars: z.union([z.literal(8), z.literal(16)]).optional(),
+  phraseStartSeconds: z.number().min(0).max(1200).optional(),
+  phraseEndSeconds: z.number().min(0).max(1200).optional(),
+});
+const stemBeatsCuesSchema = z.object({
+  incoming: z.array(stemBeatsCueSchema).max(8),
+  outgoing: z.array(stemBeatsCueSchema).max(8),
+});
+type StemBeatsCuePreparation =
+  | { outcome: 'measured' | 'reused'; cues: z.infer<typeof stemBeatsCuesSchema> }
+  | { outcome: 'missing' | 'unavailable' | 'conflict' | 'failed'; reason: string };
+
+export async function prepareStemBeatsCues(trackId: string): Promise<StemBeatsCuePreparation> {
+  if (!wholeBeatGridEnabled()) return { outcome: 'unavailable', reason: 'Beat This is off.' };
+  if (preparing) return { outcome: 'conflict', reason: 'An analysis job is already preparing a grid or cues.' };
+  const before = snapshot(trackId);
+  if (!before) return { outcome: 'missing', reason: 'This track is not in the library.' };
+  const grid = savedGridFor(before);
+  if (!grid || !before.revision) {
+    return { outcome: 'conflict', reason: 'Prepare a current whole-track beat grid first.' };
+  }
+
+  const dbNonce = getDbNonce();
+  const revision = before.revision;
+  const isCurrent = () => wholeBeatGridEnabled() && dbNonce === getDbNonce() && sameSnapshot(before, snapshot(trackId));
+  preparing = true;
+  if (!claimAnalyzerJob('beat-grid')) {
+    preparing = false;
+    return { outcome: 'conflict', reason: 'The analyzer is busy with pick-time stem work.' };
+  }
+  try {
+    const saved = requireDb().prepare(
+      'SELECT cues_json FROM stem_beats_cues WHERE track_id = ? AND grid_revision = ?',
+    ).pluck().get(trackId, revision);
+    // Check the current raw stream as a same-size replacement can precede the library scan.
+    if (typeof saved === 'string') {
+      const stored = stemBeatsCuesSchema.safeParse(JSON.parse(saved));
+      if (stored.success) {
+        const verified = await requestWholeBeatGrid(trackId, 'beat_grid_source');
+        if (verified?.status !== 'ok') return { outcome: 'failed', reason: 'Could not verify the current recording.' };
+        return isCurrent() && sameSource(grid.source, beatGridSourceSchema.safeParse(verified.data?.beat_grid_source).data)
+          ? { outcome: 'reused', cues: stored.data } : sourceChanged;
+      }
+    }
+
+    const answer = await requestStemBeatsCues(trackId, grid);
+    if (answer?.status === 'unavailable') {
+      return { outcome: 'unavailable', reason: 'Stem Beats cue fitting is unavailable on the analyzer.' };
+    }
+    const parsed = stemBeatsCuesSchema.safeParse(answer?.data?.stem_beats_cues);
+    const duration = grid.durationMs / 1000;
+    if (answer?.status !== 'ok' || !parsed.success
+      || parsed.data.incoming.some(cue => cue.reason !== 'opening' || cue.sourceSeconds >= duration
+        || (cue.phraseStartSeconds != null && cue.phraseStartSeconds > cue.sourceSeconds))
+      || parsed.data.outgoing.some(cue => cue.reason !== 'ending' || cue.sourceSeconds < duration / 2
+        || cue.phraseEndSeconds == null || cue.phraseEndSeconds <= cue.sourceSeconds
+        || cue.phraseEndSeconds > duration + 0.001)) {
+      return { outcome: 'failed', reason: 'The analyzer could not fit cues to the saved grid.' };
+    }
+    const verified = await requestWholeBeatGrid(trackId, 'beat_grid_source');
+    if (verified?.status !== 'ok') return { outcome: 'failed', reason: 'Could not verify the current recording.' };
+    if (!sameSource(grid.source, beatGridSourceSchema.safeParse(verified.data?.beat_grid_source).data)) return sourceChanged;
+    const db = requireDb();
+    const savedCues = db.transaction(() => {
+      if (!isCurrent()) return false;
+      db.prepare(`INSERT INTO stem_beats_cues (track_id, grid_revision, cues_json) VALUES (?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET grid_revision = excluded.grid_revision, cues_json = excluded.cues_json`)
+        .run(trackId, revision, JSON.stringify(parsed.data));
+      return true;
+    }).immediate();
+    return savedCues ? { outcome: 'measured', cues: parsed.data } : sourceChanged;
+  } finally {
+    preparing = false;
+    releaseAnalyzerJob('beat-grid');
   }
 }

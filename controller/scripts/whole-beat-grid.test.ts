@@ -27,6 +27,8 @@ let changedDuringMeasurement = false;
 let malformed = false;
 let sparse = false;
 let missingModel = false;
+let cueRequests = 0;
+let replaceWhileFittingCues = false;
 let measured = 0;
 let facetRequests = 0;
 let lastGridDevice: string | undefined;
@@ -50,6 +52,15 @@ const sidecar = createServer(async (req, res) => {
   }
   if (facet === 'beat_grid') lastGridOptIn = payload.whole_beat_grid_opt_in;
   const answer = (data: object) => send({ ok: true, facets: { [facet]: { status: 'ok', data } } });
+  if (facet === 'stem_beats_cues') {
+    cueRequests++;
+    assert.equal(payload.stem_beats_grid.source.sha256, current.sha256);
+    if (replaceWhileFittingCues) current = fingerprint('f');
+    return answer({ stem_beats_cues: {
+      incoming: [{ sourceSeconds: 0.5, bpm: 120, strength: 1, reason: 'opening', timingSource: 'fitted-grid' }],
+      outgoing: [],
+    } });
+  }
   if (facet === 'beat_grid_source' || payload.beat_grid_source?.sha256 === current.sha256) {
     return answer({ beat_grid_source: current });
   }
@@ -70,7 +81,7 @@ process.env.ANALYZE_URL = `http://127.0.0.1:${(sidecar.address() as AddressInfo)
 
 const db = await import('../src/music/library-db.js');
 const { canonicalId } = await import('../src/music/id-canonical.js');
-const { cachedWholeBeatGrid, compactLegacyWholeBeatGridRows, prepareQueuedWholeBeatGrid, prepareWholeBeatGrid } = await import('../src/music/whole-beat-grid.js');
+const { cachedWholeBeatGrid, compactLegacyWholeBeatGridRows, prepareQueuedWholeBeatGrid, prepareStemBeatsCues, prepareWholeBeatGrid } = await import('../src/music/whole-beat-grid.js');
 await db.open({ embeddingDim: 8 });
 const file = { title: 'Fixture', artist: 'Fixture', fileSize: 123 };
 const legacy = '1'.repeat(32);
@@ -444,6 +455,31 @@ test('backfill pauses between tracks, keeps completed grids and resumes gaps', a
   for (let i = 0; i < 120 && beatGridStatus().job?.status === 'running'; i++) await delay(20);
   assert.equal(beatGridStatus().job?.status, 'complete');
   assert.equal(measured, before + 1);
+});
+
+test('Stem Beats reuses verified cues and rejects results from a replaced recording', async () => {
+  const id = 'stem-beats-cue-test';
+  const previousSource = current;
+  current = fingerprint('d');
+  process.env.ANALYZE_DOWNBEATS = 'beat-this';
+  db.upsertTrackMeta(id, file);
+  try {
+    assert.equal((await prepareStemBeatsCues(id)).outcome, 'conflict');
+    assert.equal((await prepareWholeBeatGrid(id)).outcome, 'measured');
+    const first = await prepareStemBeatsCues(id);
+    assert.equal(first.outcome, 'measured');
+    assert.deepEqual(await prepareStemBeatsCues(id), { ...first, outcome: 'reused' });
+    assert.equal(cueRequests, 1);
+
+    assert.equal((await prepareWholeBeatGrid(id, 'cpu', true)).outcome, 'measured');
+    replaceWhileFittingCues = true;
+    assert.equal((await prepareStemBeatsCues(id)).outcome, 'conflict');
+    assert.equal(cueRequests, 2);
+    assert.equal(db.requireDb().prepare('SELECT cues_json FROM stem_beats_cues WHERE track_id = ?').pluck().get(id), undefined);
+  } finally {
+    replaceWhileFittingCues = false;
+    current = previousSource;
+  }
 });
 
 test('station defaults to Legacy and persists an explicit Whole-track choice', async () => {
