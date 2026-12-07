@@ -2,11 +2,14 @@
 // before saving new evidence. Playback verifies against the resolved audio.
 import { randomUUID } from 'node:crypto';
 import { logEvent } from '../observability/events.js';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import * as settings from '../settings.js';
 import { beatGridSourceSchema, wholeTrackBeatGridSchema, type BeatGridSource, type WholeTrackBeatGrid } from '../schemas/beat-grid.js';
 import { envStr } from '../util/env.js';
 import { requestWholeBeatGrid, type BeatGridDevice } from './analyzer.js';
+import { analyzerJobActive, claimAnalyzerJob, releaseAnalyzerJob } from './analyzer-job-slot.js';
 import { getDb, getDbNonce, requireDb } from './library-db.js';
+import * as subsonic from './subsonic.js';
 
 type Preparation =
   | { outcome: 'measured' | 'reused'; grid: WholeTrackBeatGrid; device?: 'cpu' | 'gpu'; fallbackReason?: string }
@@ -16,26 +19,35 @@ interface TrackSnapshot {
   rowId: number;
   bytes: number | null;
   path: string | null;
+  title: string | null;
   revision: string | null;
   gridJson: string | null;
+  gridBlob: Buffer | null;
+  encodingVersion: number | null;
+  sourceBytes: number | null;
 }
 
 function snapshot(trackId: string): TrackSnapshot | undefined {
   return requireDb().prepare(`
-    SELECT t.rowid AS rowId, t.file_size AS bytes, t.file_path AS path,
-           g.revision, g.grid_json AS gridJson
+    SELECT t.rowid AS rowId, t.file_size AS bytes, t.file_path AS path, t.title,
+           g.revision, g.grid_json AS gridJson, g.grid_blob AS gridBlob,
+           g.encoding_version AS encodingVersion, g.source_bytes AS sourceBytes
     FROM tracks t LEFT JOIN whole_track_beat_grids g ON g.track_id = t.id WHERE t.id = ?
   `).get(trackId) as TrackSnapshot | undefined;
 }
 
 function sameSnapshot(a: TrackSnapshot, b: TrackSnapshot | undefined): boolean {
-  return !!b && a.rowId === b.rowId && a.bytes === b.bytes && a.path === b.path && a.revision === b.revision;
+  return !!b && a.rowId === b.rowId && a.bytes === b.bytes && a.path === b.path
+    && a.title === b.title && a.revision === b.revision;
 }
 
-function parseSavedGrid(gridJson: string | null): WholeTrackBeatGrid | null {
-  if (!gridJson) return null;
+function parseSavedGrid(gridJson: string | null, gridBlob: Buffer | null, encodingVersion: number | null): WholeTrackBeatGrid | null {
   try {
-    const parsed = wholeTrackBeatGridSchema.safeParse(JSON.parse(gridJson));
+    const json = gridBlob && encodingVersion === 1
+      ? inflateRawSync(gridBlob).toString('utf8')
+      : gridJson;
+    if (!json) return null;
+    const parsed = wholeTrackBeatGridSchema.safeParse(JSON.parse(json));
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
@@ -47,9 +59,15 @@ export function wholeBeatGridEnabled(): boolean {
     ?? envStr('ANALYZE_DOWNBEATS', '').trim().toLowerCase() === 'beat-this';
 }
 
+function localAudioPath(row: TrackSnapshot | undefined, trackId: string): string | null {
+  if (!row?.path || row.bytes == null || !row.title) return null;
+  return subsonic.getLocalPath({ id: trackId, path: row.path, size: row.bytes, title: row.title });
+}
+
 function savedGridFor(row: TrackSnapshot | undefined): WholeTrackBeatGrid | null {
-  const grid = parseSavedGrid(row?.gridJson ?? null);
-  return grid && (row?.bytes == null || row.bytes === grid.source.bytes) ? grid : null;
+  const grid = row && parseSavedGrid(row.gridJson, row.gridBlob, row.encodingVersion);
+  return grid && (row?.bytes == null || row.bytes === grid.source.bytes)
+    && (row?.sourceBytes == null || row.sourceBytes === grid.source.bytes) ? grid : null;
 }
 
 // Candidate only. The mixer compares its raw download to source before use.
@@ -61,6 +79,23 @@ export function cachedWholeBeatGrid(trackId: string | null | undefined): WholeTr
   } catch {
     return null;
   }
+}
+
+// Compact legacy JSON a small rowid window at a time during the library scan.
+export function compactLegacyWholeBeatGridRows(afterRowId: number, throughRowId: number): void {
+  const db = getDb();
+  if (!db || throughRowId <= afterRowId) return;
+  const rows = db.prepare(`SELECT g.track_id AS trackId, g.revision, g.grid_json AS gridJson
+    FROM whole_track_beat_grids g JOIN tracks t ON t.id = g.track_id
+    WHERE t.rowid > ? AND t.rowid <= ? AND g.grid_blob IS NULL AND g.encoding_version = 0
+      AND json_valid(g.grid_json)`).all(afterRowId, throughRowId) as Array<{
+        trackId: string; revision: string; gridJson: string;
+      }>;
+  const update = db.prepare(`UPDATE whole_track_beat_grids SET grid_json = '{}', grid_blob = ?, encoding_version = 1
+    WHERE track_id = ? AND revision = ? AND grid_blob IS NULL AND encoding_version = 0`);
+  db.transaction(() => {
+    for (const row of rows) update.run(deflateRawSync(Buffer.from(row.gridJson)), row.trackId, row.revision);
+  }).immediate();
 }
 
 const sameSource = (a: BeatGridSource, b?: BeatGridSource) => !!b && a.sha256 === b.sha256 && a.bytes === b.bytes;
@@ -78,7 +113,7 @@ const MAX_BACKGROUND_RETRIES = 512;
 export async function prepareQueuedWholeBeatGrid(
   tracks: readonly ({ id?: string | null; duration?: number | null } | undefined)[],
 ): Promise<void> {
-  if (!wholeBeatGridEnabled() || preparing || !getDb()) return;
+  if (!wholeBeatGridEnabled() || preparing || analyzerJobActive('pick-time-stems') || !getDb()) return;
   const dbNonce = getDbNonce();
   for (const track of tracks) {
     if (!track?.id || !track.duration || track.duration < 0 || track.duration > MAX_BACKGROUND_TRACK_SEC) continue;
@@ -106,6 +141,7 @@ export async function prepareQueuedWholeBeatGrid(
       reason: 'reason' in result ? result.reason : null,
     });
     if (result.outcome !== 'measured' && result.outcome !== 'reused') {
+      if (result.outcome === 'conflict' && result.reason === 'The analyzer is busy with pick-time stem separation.') return;
       backgroundRetries.set(trackId, { row, dbNonce, after: Date.now() + BACKGROUND_RETRY_MS });
       if (backgroundRetries.size > MAX_BACKGROUND_RETRIES) {
         const oldest = backgroundRetries.keys().next().value;
@@ -126,10 +162,19 @@ export async function prepareWholeBeatGrid(trackId: string, device: BeatGridDevi
   const dbNonce = getDbNonce();
   const isCurrent = () => dbNonce === getDbNonce() && sameSnapshot(before, snapshot(trackId));
   const cached = refresh ? null : savedGridFor(before);
+  const path = localAudioPath(before, trackId);
 
   preparing = true;
   try {
-    const answer = await requestWholeBeatGrid(trackId, 'beat_grid', cached?.source, device);
+    if (!claimAnalyzerJob('beat-grid')) {
+      return { outcome: 'conflict', reason: 'The analyzer is busy with pick-time stem separation.' };
+    }
+    let answer;
+    try {
+      answer = await requestWholeBeatGrid(trackId, 'beat_grid', cached?.source, device, path ?? undefined);
+    } finally {
+      releaseAnalyzerJob('beat-grid');
+    }
     if (answer?.status === 'unavailable') {
       return { outcome: 'unavailable', reason: answer.reason ?? 'Beat This is unavailable on the analyzer.' };
     }
@@ -145,20 +190,22 @@ export async function prepareWholeBeatGrid(trackId: string, device: BeatGridDevi
       return { outcome: 'conflict', reason: `The library records ${before.bytes} bytes and the current stream has ${grid.source.bytes} bytes.` };
     }
 
-    // The downloaded bytes were stable during inference. A second fingerprint
-    // catches a same-sized replacement on the server before the old job saves.
-    const verified = await requestWholeBeatGrid(trackId, 'beat_grid_source');
-    if (verified?.status !== 'ok') return { outcome: 'failed', reason: 'Could not verify the current recording.' };
-    if (!sameSource(grid.source, beatGridSourceSchema.safeParse(verified.data?.beat_grid_source).data)) return sourceChanged;
-
+    // The worker fingerprints the exact local copy it measured and rechecks a
+    // shared path after inference. Playback verifies the same digest on air.
     const db = requireDb();
-    const gridJson = JSON.stringify(grid);
+    const gridBlob = deflateRawSync(Buffer.from(JSON.stringify(grid)));
     const revision = randomUUID();
+    const measuredAt = new Date().toISOString();
     const savedGrid = db.transaction(() => {
       if (!isCurrent()) return false;
-      db.prepare(`INSERT INTO whole_track_beat_grids (track_id, revision, grid_json) VALUES (?, ?, ?)
-        ON CONFLICT(track_id) DO UPDATE SET revision = excluded.revision, grid_json = excluded.grid_json`)
-        .run(trackId, revision, gridJson);
+      db.prepare(`INSERT INTO whole_track_beat_grids
+        (track_id, revision, grid_json, grid_blob, encoding_version, status, source_bytes, model, model_sha256, measured_at)
+        VALUES (?, ?, '{}', ?, 1, ?, ?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET revision = excluded.revision, grid_json = '{}',
+          grid_blob = excluded.grid_blob, encoding_version = excluded.encoding_version,
+          status = excluded.status, source_bytes = excluded.source_bytes, model = excluded.model,
+          model_sha256 = excluded.model_sha256, measured_at = excluded.measured_at`)
+        .run(trackId, revision, gridBlob, grid.status, grid.source.bytes, grid.model, grid.modelSha256, measuredAt);
       return true;
     }).immediate();
     const measuredDevice = answer.data?.beat_grid_device;
