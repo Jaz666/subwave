@@ -17,6 +17,10 @@ import { writerSources } from '../../util/script-leak-sources.js';
 import { standInToken } from '../stand-in-policy.js';
 import { introMsOf } from './runs.js';
 import { releaseExtendedSleeveNoteReservation } from '../../sleeve-notes/link-selection.js';
+import * as subFlows from '../../music/sub-flow.js';
+import { discardFlow } from '../../music/sub-flow-playback.js';
+import { flowForPrompt } from '../../music/sub-flow-selection.js';
+import { flowPlaybackStatus } from '../liquidsoap-control.js';
 import { VOCAL_RUNWAY_FLOOR_MS } from '../vocal-runway.js';
 import { previewedShowHandover } from '../../context.js';
 import type { PromptHandover } from '../host-name-guard.js';
@@ -42,6 +46,7 @@ export async function generatePickLink(
     let sleeveClaimUseId: string | null = null;
     const generated = await generate({
       ...args,
+      flow: flowForPrompt((args.current as Track | undefined)?.subFlow),
       ...(suppressExtendedSleeveNote ? { suppressExtendedSleeveNote: true } : {}),
       persona: introPersona,
       onSleeveNoteUse: (id: string) => { sleeveClaimUseId = id; },
@@ -154,6 +159,10 @@ export function trimLinkToIntro(
     return null;
   }
   let display = normalizeForDisplay(clean);
+  // Flow links may use only the actual entry's safe opening, never a companion's.
+  const flowRunway = song?.subFlow
+    ? Math.max(0, Number(song.duration ?? song.duration_sec) - settings.get().picker.flowProtectBeforeSec - 4) * 1000 : null;
+  if (flowRunway != null && flowRunway < VOCAL_RUNWAY_FLOOR_MS) return null;
   // A word from another writing system goes here too, before the budget and
   // before the caller records the line as the pick's `say` (queue.speakable
   // is the rule's gate; the free-text writer has had its one retry).
@@ -177,7 +186,7 @@ export function trimLinkToIntro(
   // vocal entry leaves no runway.
   const spoken = normalizeForSpeech(clean, settings.get().tts?.corrections, String(speaker.language || ''));
   const pace = speechPaceScale('link', speaker) * spokenWordScale(display, spoken);
-  return dj.enforceIntroBudget(display, introMsOf(song), pace, dj.firstVocalMsFor(song)) || null;
+  return dj.enforceIntroBudget(display, flowRunway == null ? introMsOf(song) : Math.min(flowRunway, introMsOf(song) ?? flowRunway), pace, dj.firstVocalMsFor(song)) || null;
 }
 
 // `link` is attached to the queued item so the queue airs it at the transition
@@ -237,7 +246,7 @@ export async function enqueuePick(
   if (dissolve) track.dissolve = true;
   if (chop) track.chop = true;
   if (loop) track.loop = true;
-  const pos = await queue.push({
+  const queueOptions = {
     track,
     requestedBy: null,
     intent: reason || 'ai pick',
@@ -253,11 +262,31 @@ export async function enqueuePick(
     linkPrev,
     linkClockAt,
     selectionShowAt: showAt,
-    // Marks one of a steer's opening tracks (queue/types.ts); private.
-    steer: steerKey,
-    // The operator asked for this line by hand (a steer's introduction).
-    introByOperator: !!introLink && introByOperator,
-  });
+  };
+  let pos: number;
+  if (song.subFlow) {
+    let prepared: Awaited<ReturnType<typeof subFlows.preparePlayback>> | null = null;
+    try {
+      await flowPlaybackStatus();
+      prepared = await subFlows.preparePlayback(song.subFlow.id, song.subFlow.revision);
+      pos = await queue.queueFlow(prepared, {
+        ...queueOptions, automatic: true, steer: steerKey,
+        introByOperator: !!introLink && introByOperator,
+      });
+    } catch (error) {
+      if (prepared) await discardFlow(prepared);
+      queue.log('picker', `Flow “${song.subFlow.name}” refused: ${error instanceof Error ? error.message : String(error)}`);
+      return -1;
+    }
+  } else {
+    pos = await queue.push({
+      ...queueOptions,
+      // Marks one of a steer's opening tracks (queue/types.ts); private.
+      steer: steerKey,
+      // The operator asked for this line by hand (a steer's introduction).
+      introByOperator: !!introLink && introByOperator,
+    });
+  }
   if (pos === -2) {
     if (sleeveClaimUseId) {
       try { releaseExtendedSleeveNoteReservation(sleeveClaimUseId); } catch {}

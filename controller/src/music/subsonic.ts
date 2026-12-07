@@ -320,6 +320,11 @@ export async function search(query, { songCount = 20, songOffset = 0, includeBlo
   return (await searchPage(query, { songCount, songOffset, includeBlocked })).songs;
 }
 
+export async function searchAlbums(query: string) {
+  const r = await call('search3', { query, artistCount: 0, songCount: 0, albumCount: 50 }, RETRY_FAST_TRANSPORT);
+  return r.searchResult3?.album || [];
+}
+
 // search() plus `rawCount`: how many songs the server returned for the page
 // BEFORE the archive and blocklist filters. A caller asking "was that a full
 // page?" must ask this — a 25-row page with one blocked track is still a full
@@ -720,6 +725,7 @@ export async function getAlbumWithSongs(id: string, { requireComplete = false, s
   if (!r.album) return null;
   return { album: r.album, songs: rejectArchive(r.album.song || []) };
 }
+
 // The album exactly as Navidrome answers it, with no archive or blocklist
 // filter, or null when the answer carries none. For heart-follow-policy.ts,
 // which asks whether an id is still listed: a blocked song is still on the
