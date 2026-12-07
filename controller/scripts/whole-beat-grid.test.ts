@@ -482,6 +482,39 @@ test('Stem Beats reuses verified cues and rejects results from a replaced record
   }
 });
 
+test('background Stem Beats waits for another encounter after generating a grid', async () => {
+  const id = 'stem-beats-background';
+  const track = { id, duration: 120 };
+  const previousSource = current;
+  const settings = await import('../src/settings.js');
+  const originalMode = settings.get().audio.wholeTrackBeatGrids;
+  current = fingerprint('e');
+  db.upsertTrackMeta(id, { ...file, genres: ['House'] });
+  db.requireDb().prepare('UPDATE tracks SET bpm = 120 WHERE id = ?').run(id);
+  measureFixture = async () => ({ ...playbackGrid, source: current });
+  try {
+    await settings.update({ audio: { wholeTrackBeatGrids: true }, transitions: { newStyleStemBeats: true } });
+    const before = cueRequests;
+    await prepareQueuedWholeBeatGrid([track]);
+    assert.ok(cachedWholeBeatGrid(id));
+    await prepareQueuedWholeBeatGrid([track]);
+    assert.equal(cueRequests, before);
+
+    await settings.update({ transitions: { newStyleStemBeats: false } });
+    await prepareQueuedWholeBeatGrid([{ ...track }]);
+    assert.equal(cueRequests, before);
+    await settings.update({ transitions: { newStyleStemBeats: true } });
+    await prepareQueuedWholeBeatGrid([{ ...track }]);
+    assert.equal(cueRequests, before + 1);
+    await prepareQueuedWholeBeatGrid([{ ...track }]);
+    assert.equal(cueRequests, before + 1);
+  } finally {
+    measureFixture = undefined;
+    current = previousSource;
+    await settings.update({ audio: { wholeTrackBeatGrids: originalMode ?? false }, transitions: { newStyleStemBeats: false } });
+  }
+});
+
 test('station defaults to Legacy and persists an explicit Whole-track choice', async () => {
   const settings = await import('../src/settings.js');
   const { wholeBeatGridEnabled } = await import('../src/music/whole-beat-grid.js');

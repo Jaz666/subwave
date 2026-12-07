@@ -819,6 +819,7 @@ export const transitionsPatchSchema = settingsBlockOf({
   // save-time refusal. Do not add one here.
   pairDrain: settingsBoolLike(),
   stemBlends: settingsBoolLike(),
+  newStyleStemBeats: settingsStrictOneOf([true, false], 'transitions.newStyleStemBeats must be true or false'),
   pickTimeStems: settingsBoolLike(),
   equalPowerCrossfade: settingsBoolLike(),
   // New keys, so no stored leniency to preserve: refused unless a real

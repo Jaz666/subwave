@@ -9,7 +9,8 @@ import { beatGridSourceSchema, wholeTrackBeatGridSchema, type BeatGridSource, ty
 import { envStr } from '../util/env.js';
 import { requestStemBeatsCues, requestWholeBeatGrid, type BeatGridDevice } from './analyzer.js';
 import { analyzerJobActive, claimAnalyzerJob, releaseAnalyzerJob } from './analyzer-job-slot.js';
-import { getDb, getDbNonce, requireDb } from './library-db.js';
+import { stemBeatsDanceGenres } from './stem-beats-eligibility.js';
+import { getDb, getDbNonce, getTrackLite, requireDb } from './library-db.js';
 import * as subsonic from './subsonic.js';
 
 type Preparation =
@@ -26,13 +27,15 @@ interface TrackSnapshot {
   gridBlob: Buffer | null;
   encodingVersion: number | null;
   sourceBytes: number | null;
+  hasCues: number;
 }
 
 function snapshot(trackId: string): TrackSnapshot | undefined {
   return requireDb().prepare(`
     SELECT t.rowid AS rowId, t.file_size AS bytes, t.file_path AS path, t.title,
            g.revision, g.grid_json AS gridJson, g.grid_blob AS gridBlob,
-           g.encoding_version AS encodingVersion, g.source_bytes AS sourceBytes
+           g.encoding_version AS encodingVersion, g.source_bytes AS sourceBytes,
+           EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision) AS hasCues
     FROM tracks t LEFT JOIN whole_track_beat_grids g ON g.track_id = t.id WHERE t.id = ?
   `).get(trackId) as TrackSnapshot | undefined;
 }
@@ -110,30 +113,42 @@ const MAX_BACKGROUND_TRACK_SEC = 15 * 60;
 const MAX_BACKGROUND_TRACK_BYTES = 128 * 1024 * 1024;
 const BACKGROUND_RETRY_MS = 30 * 60_000;
 const MAX_BACKGROUND_RETRIES = 512;
+const encounteredWithoutGrid = new WeakSet<object>();
 
 export async function prepareQueuedWholeBeatGrid(
   tracks: readonly ({ id?: string | null; duration?: number | null } | undefined)[],
 ): Promise<void> {
   if (!wholeBeatGridEnabled() || preparing || analyzerJobActive('pick-time-stems') || !getDb()) return;
   const dbNonce = getDbNonce();
+  const prepareCues = settings.get().transitions.newStyleStemBeats;
   for (const track of tracks) {
     if (!track?.id || !track.duration || track.duration < 0 || track.duration > MAX_BACKGROUND_TRACK_SEC) continue;
     const row = snapshot(track.id);
-    if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES || savedGridFor(row)) continue;
+    if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES) continue;
     const trackId = track.id;
+    const grid = savedGridFor(row);
+    if (prepareCues && !grid) encounteredWithoutGrid.add(track);
+    if (grid) {
+      if (!prepareCues || encounteredWithoutGrid.has(track) || row.hasCues
+        || grid.beatsMs.length < 64 || grid.downbeatsMs.length < 8) continue;
+      const info = getTrackLite(trackId);
+      if (info?.bpm == null || info.bpm < 90 || info.bpm > 180 || !stemBeatsDanceGenres(info.genres)) continue;
+    }
     const retry = backgroundRetries.get(trackId);
     if (retry && retry.dbNonce === dbNonce && sameSnapshot(retry.row, row) && Date.now() < retry.after) continue;
     backgroundRetries.delete(trackId);
     const startedAt = new Date().toISOString();
     const started = performance.now();
-    logEvent('beatGrid.backgroundStarted', { trackId, startedAt });
-    let result: Preparation;
+    logEvent(grid ? 'stemBeats.backgroundStarted' : 'beatGrid.backgroundStarted', { trackId, startedAt });
+    let result: Preparation | StemBeatsCuePreparation;
     try {
-      result = await prepareWholeBeatGrid(trackId, settings.get().audio.beatGridPickTimeDevice);
+      result = grid
+        ? await prepareStemBeatsCues(trackId)
+        : await prepareWholeBeatGrid(trackId, settings.get().audio.beatGridPickTimeDevice);
     } catch {
-      result = { outcome: 'failed', reason: 'Background beat-grid preparation request failed.' };
+      result = { outcome: 'failed', reason: 'Background analysis request failed.' };
     }
-    logEvent('beatGrid.backgroundFinished', {
+    logEvent(grid ? 'stemBeats.backgroundFinished' : 'beatGrid.backgroundFinished', {
       trackId, startedAt, elapsedMs: Math.round(performance.now() - started),
       outcome: result.outcome,
       gridStatus: 'grid' in result ? result.grid.status : null,
