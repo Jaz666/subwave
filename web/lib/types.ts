@@ -230,6 +230,8 @@ export interface StationState {
   /** Queue's live-edge current item. A buffered listener may still hear the prior track. */
   current?: QueueEntry | null;
   upcoming: QueueEntry[];
+  /** Human-readable description of the imminent seam from the public queue projection. */
+  nextTransition?: string | null;
   /** What `upcoming[].airsAt` means: 'fade-start' is the instant the item's
    *  fade in begins, with each seam's overlap already taken off. Absent on an
    *  older controller, whose airsAt is the previous item's end. */
