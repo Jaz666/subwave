@@ -107,7 +107,7 @@ import {
   type SteerData,
 } from './dash/queries';
 import { useCardHashJump } from '../../hooks/useCardHashJump';
-import MixingDesk from './MixingDesk';
+import NowPlayingWaveform, { MixingDeskStatus } from './subbeats/NowPlayingWaveform';
 
 // Listeners-table header cells. `sticky top-0` resolves against the ScrollArea
 // viewport, and the opaque card-bg stops rows showing through. The rule is an
@@ -572,8 +572,8 @@ export default function DashPanel() {
 
       {err && <ErrorState error={err} />}
 
-      <Card title="Mixing Desk" sub="Live waveform and transition status">
-        <MixingDesk />
+      <Card title="Mixing Desk" right={<MixingDeskStatus />}>
+        <NowPlayingWaveform />
       </Card>
 
       {/* Share rows only while Sleeve Notes is visible; otherwise Booth log fills below Queue. */}
