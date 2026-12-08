@@ -783,8 +783,8 @@ export const DEFAULTS = {
     // track nears its end), so its exit stamps — adaptive crossfade length, and
     // stem-blend clips — can be sized for the actual pair (#749). Kill-switch: off
     // reverts to the eager drain.
-    pairDrain: true,
-    // Needs pairDrain plus the heavy analyzer with a warmed stem cache.
+    pairDrain: true, // retained for older settings clients
+    // Needs the heavy analyzer with a warmed legacy stem cache.
     stemBlends: false,
     newStyleStemBeats: false,
     // Separate a picked track's missing stem windows while it is held behind

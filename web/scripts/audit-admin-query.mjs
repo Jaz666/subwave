@@ -133,6 +133,7 @@ const defaultOwnershipRegistry = [
     reads: [{ callee: 'adminJson', method: 'GET', path: '/playlists/${}', signal: 'signal' }],
     consumers: [
       { file: 'PlaylistBuilderPanel.tsx', owner: 'fetchQuery', property: 'queryFn', count: 2 },
+      { file: 'StemBeatsCueReadyList.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
     ],
   },
   {

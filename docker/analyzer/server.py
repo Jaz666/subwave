@@ -814,7 +814,7 @@ class AnalyzeRequest(BaseModel):
     whole_beat_grid_opt_in: bool = False
     stem_beats_grid: dict[str, Any] | None = None
     stem_beats_window: dict[str, Any] | None = None
-    # Explicit admin audition from already extracted Stem Beats windows.
+    # Render or audition from already extracted stem windows.
     stem_beats_audition: dict[str, Any] | None = None
     # Facet requests only: a tail measured without the vocal/stems facets also
     # carries the outro's vocal ranges (Demucs on the tail window only).
@@ -841,6 +841,7 @@ class AnalyzeRequest(BaseModel):
 
 @app.post("/analyze")
 async def analyze(req: AnalyzeRequest):
+    facets = getattr(req, "facets", None)
     if req.path:
         # A controller can reach this sidecar over HTTP without sharing its
         # state mount. Name that boundary failure before handing it to the
@@ -857,6 +858,9 @@ async def analyze(req: AnalyzeRequest):
         payload: dict[str, Any] = {"id": "1", "path": req.path}
     elif req.url:
         payload = {"id": "1", "url": req.url}
+    elif facets == ["stem_beats_audition"] and req.stem_beats_audition is not None:
+        # The worker validates and reads the two extracted windows.
+        payload = {"id": "1"}
     else:
         raise HTTPException(400, "missing 'url' or 'path'")
     if req.embed is not None:
@@ -879,7 +883,6 @@ async def analyze(req: AnalyzeRequest):
         payload["tail_window"] = req.tail_window
         if req.stream_url and "url" not in payload:
             payload["stream_url"] = req.stream_url
-    facets = getattr(req, "facets", None)
     if facets is not None:
         payload["facets"] = facets
         if facets == ["beat_grid"] and req.beat_grid_source is not None:

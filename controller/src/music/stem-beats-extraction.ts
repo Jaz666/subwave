@@ -16,6 +16,8 @@ const WindowEvidence = z.object({
   sampleRate: z.literal(44100),
   model: z.string().min(1),
   source: beatGridSourceSchema,
+  sourceMs: z.number().nonnegative().optional(),
+  extractionMs: z.number().nonnegative().optional(),
 });
 export type StemBeatsWindowEvidence = z.infer<typeof WindowEvidence> & { directory: string };
 export type StemBeatsPreview = {
@@ -57,27 +59,53 @@ async function sweepExpired(root: string): Promise<void> {
   }
 }
 
-async function removeOlderPreviews(root: string, keep: string): Promise<void> {
-  for (const entry of await readdir(root, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith('.pick-')) continue;
-    const directory = path.join(root, entry.name);
-    if (directory === keep || activeDirectories.has(directory)) continue;
-    const retained = await stat(path.join(directory, PREVIEW_MARKER)).then(() => true, () => false);
-    if (retained) await rm(directory, { recursive: true, force: true });
-  }
+export type PairedStemWindow = Omit<StemBeatsWindowRequest, 'destination' | 'side'> & { trackId: string };
+
+type ExtractedWindows = { outgoing: StemBeatsWindowEvidence; incoming: StemBeatsWindowEvidence };
+export type StemPreparationTiming = { sourceMs: number | null; extractionMs: number | null; renderMs: number };
+
+export function stemPreparationTiming({ outgoing, incoming }: ExtractedWindows, renderMs: number): StemPreparationTiming {
+  return {
+    sourceMs: outgoing.sourceMs == null || incoming.sourceMs == null ? null : outgoing.sourceMs + incoming.sourceMs,
+    extractionMs: outgoing.extractionMs == null || incoming.extractionMs == null ? null : outgoing.extractionMs + incoming.extractionMs,
+    renderMs: Math.round(renderMs),
+  };
 }
+
+type UseWindows<T> = (windows: ExtractedWindows, evidenceCurrent: () => boolean) => Promise<T>;
 
 /** Keep both windows available for the caller's work, then release the workspace. */
 export async function withStemBeatsWindows<T>(
   plan: PairPlan,
   deadlineMs: number,
-  use: (windows: {
-    outgoing: z.infer<typeof WindowEvidence> & { directory: string };
-    incoming: z.infer<typeof WindowEvidence> & { directory: string };
-  }) => Promise<T>,
+  use: UseWindows<T>,
+  options: { retainOnSuccess?: boolean; stillCurrent?: () => boolean } = {},
+): Promise<T> {
+  const { timing, outgoing, incoming } = plan;
+  return withVerifiedStemWindows({
+    outgoing: {
+      ...outgoing, startSample: timing.outgoingStartSample,
+      endSample: timing.outgoingRamp?.sourceEndSample ?? timing.outgoingStartSample + timing.outgoingEndFrame,
+      originalEdgeSamples: Math.round(.55 * timing.sampleRate),
+    },
+    incoming: {
+      ...incoming, startSample: 0, endSample: timing.incomingResumeSample,
+      originalEdgeSamples: timing.clipFrames - timing.releaseEndFrame,
+    },
+  }, deadlineMs, () => options.stillCurrent?.() !== false
+    && cachedStemBeatsCues(outgoing.trackId)?.revision === outgoing.revision
+    && cachedStemBeatsCues(incoming.trackId)?.revision === incoming.revision, use, options);
+}
+
+export async function withVerifiedStemWindows<T>(
+  plan: { outgoing: PairedStemWindow; incoming: PairedStemWindow },
+  deadlineMs: number,
+  stillCurrent: () => boolean,
+  use: UseWindows<T>,
   options: { retainOnSuccess?: boolean } = {},
 ): Promise<T> {
-  if (extracting) throw new Error('A Stem Beats extraction is already running.');
+  const evidenceCurrent = () => Date.now() < deadlineMs && stillCurrent();
+  if (extracting) throw new Error('A stem window extraction is already running.');
   extracting = true;
   let directory: string | undefined;
   let retained = false;
@@ -99,12 +127,13 @@ export async function withStemBeatsWindows<T>(
       await chmod(destination, 0o777);
     }
 
-    const run = async (role: PairPlan['outgoing'], request: StemBeatsWindowRequest) => {
-      const remainingMs = Math.floor(deadlineMs - Date.now());
-      if (remainingMs < 1 || cachedStemBeatsCues(role.trackId)?.revision !== role.revision) {
-        throw new Error('The Stem Beats extraction plan is stale or out of time.');
-      }
-      const answer = await requestStemBeatsWindow(role.trackId, request, remainingMs);
+    const run = async (role: PairedStemWindow, side: 'head' | 'tail', destination: string) => {
+      if (!evidenceCurrent()) throw new Error('The stem extraction plan is stale or out of time.');
+      const request = {
+        side, destination, source: role.source, startSample: role.startSample, endSample: role.endSample,
+        originalEdgeSamples: role.originalEdgeSamples,
+      };
+      const answer = await requestStemBeatsWindow(role.trackId, request, deadlineMs);
       const parsed = WindowEvidence.safeParse(answer?.data?.stem_beats_window);
       if (answer?.status !== 'ok' || !parsed.success) {
         throw new Error(answer?.reason ?? 'The analyzer did not complete the Stem Beats window.');
@@ -121,31 +150,25 @@ export async function withStemBeatsWindows<T>(
       return { ...evidence, directory: request.destination };
     };
 
-    const { timing } = plan;
-    const outgoing = await run(plan.outgoing, {
-      side: 'tail', destination: tail, source: plan.outgoing.source,
-      startSample: timing.outgoingStartSample,
-      endSample: timing.outgoingRamp?.sourceEndSample ?? timing.outgoingStartSample + timing.outgoingEndFrame,
-    });
-    const incoming = await run(plan.incoming, {
-      side: 'head', destination: head, source: plan.incoming.source,
-      startSample: 0, endSample: timing.incomingResumeSample,
-    });
-    if (Date.now() >= deadlineMs || outgoing.model !== incoming.model
-      || cachedStemBeatsCues(plan.outgoing.trackId)?.revision !== plan.outgoing.revision
-      || cachedStemBeatsCues(plan.incoming.trackId)?.revision !== plan.incoming.revision) {
-      throw new Error('The Stem Beats extraction plan changed or expired while processing.');
+    const outgoing = await run(plan.outgoing, 'tail', tail);
+    const incoming = await run(plan.incoming, 'head', head);
+    if (outgoing.model !== incoming.model || !evidenceCurrent()) {
+      throw new Error('The stem extraction plan changed or expired while processing.');
     }
-    const result = await use({ outgoing, incoming });
+    const result = await use({ outgoing, incoming }, evidenceCurrent);
     if (options.retainOnSuccess) {
-      try {
-        await removeOlderPreviews(parent, directory);
-        const expiresAt = Date.now() + STEM_BEATS_PREVIEW_RETENTION_MS;
-        await writeFile(path.join(directory, PREVIEW_MARKER), JSON.stringify({ expiresAt }), { mode: 0o666 });
-        const timer = setTimeout(() => { void rm(directory!, { recursive: true, force: true }); }, STEM_BEATS_PREVIEW_RETENTION_MS);
+      const expiresAt = Date.now() + STEM_BEATS_PREVIEW_RETENTION_MS;
+      const markerWritten = await writeFile(path.join(directory, PREVIEW_MARKER), JSON.stringify({ expiresAt }), { mode: 0o666 })
+        .then(() => true, () => false);
+      if (!evidenceCurrent()) throw new Error('The stem extraction plan changed or expired before arming.');
+      if (markerWritten) {
+        const previewDirectory = directory;
+        const timer = setTimeout(() => {
+          void rm(previewDirectory, { recursive: true, force: true }).catch(() => {});
+        }, STEM_BEATS_PREVIEW_RETENTION_MS);
         timer.unref();
         retained = true;
-      } catch { /* preview retention is optional; a valid rendered transition still airs */ }
+      }
     }
     return result;
   } finally {

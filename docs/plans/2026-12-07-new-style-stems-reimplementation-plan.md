@@ -433,8 +433,9 @@ committed, pushed, or deployed.
    authorization checks are in place; station restart/cancellation and browser
    review still need runtime confirmation.
 2. Verify Regular Stem Blend admission and fallback behavior with representative
-   whole grids and cached windows, including contention and deadline expiry;
-   expose its New Style setting only after that check.
+   whole grids and cached windows, including contention and deadline expiry.
+   The New Style setting is exposed; current-grid blends have rendered and
+   aired, with one recent pair confirmed sounding good.
 3. Finish Library Tagging integration and verify that selection scans, full
    Beat Grid runs, pause/cancel, and cue progress all report the same shared
    job state.
@@ -445,6 +446,78 @@ committed, pushed, or deployed.
   current single-job slot and pick-time grid priority until station evidence
   supports changing the limit; evaluate analyzer capacity and transition
   deadlines before proposing a different policy.
+- Add an operator option to retain successful New Style pick-time stem
+  extractions as reusable cache entries instead of keeping them only in the
+  short-lived preview workspace. Before implementation, decide whether the
+  existing per-track head/tail cache can represent the exact source windows
+  used by whole-grid blends, or whether reusable entries need keys that include
+  source identity, grid revision, window bounds, role and extraction model.
+  Preserve source verification and keep partial, stale or failed extractions
+  out of the reusable cache.
+- Define what the retention option does when the configured stem-cache budget
+  is full. Integrate writes, accounting, queued-track protection and eviction
+  with the existing stem-cache journal, budget and cleanup/sweep paths; protect
+  active render inputs and previews. Decide whether a full cache skips saving
+  the new extraction or evicts eligible older entries, and report the outcome
+  clearly. Do not require a library-wide re-separation to enable this option.
+- Add a separate operator action to remove Legacy per-track Stem files.
+  First show a dry-run count and byte total, then require an explicit
+  irreversible-action warning and multiple confirmations. Refuse removal
+  while cache writes or stem analysis are active, verify the configured cache
+  root is online, and restrict deletion to recognized Legacy per-track cache
+  entries inside that root. Preserve Beat This grids/cues, New Style pick-time
+  previews or cache entries, rendered transitions and feature-owned
+  directories such as `stembeats` and `stemblends`.
+
+### Remaining work carried over from the 25 November tempo/EQ plan
+
+The earlier [tempo, EQ and clash-control plan](/home/jaz666/codex/stembeats-tempo-eq-20261125/docs/plans/2026-11-25-stems-tempo-eq-and-clash-control-plan.md)
+was written against head/tail grids. Its completed offline audition notes remain
+useful, but the following acceptance work still applies to this whole-track-grid
+implementation:
+
+- **Set the Stem Beats tempo policy.** The current live planner accepts up to a
+  12% symmetric pair gap with no more than 6% adjustment on either deck. The
+  earlier plan proposed 12% for offline trials and left the production ceiling
+  open. Listen to newly admitted pairs near the upper limit in both track
+  orders, then confirm or lower the live limit. Keep the 8% incoming-only path
+  and split-tempo path separately described in policy and diagnostics.
+- **Reconfirm Stem Beats timing and treatments on whole-track grids.** The live
+  baseline is an eight-bar outgoing ramp and sixteen-bar incoming return. Test
+  the 120/134 BPM pair in both directions with whole-grid evidence and compare
+  the aired join with the previous output. Compare eight- and sixteen-bar
+  overlaps separately from ramp duration. Re-audition brightness, bass swap,
+  and their combination across vocal and instrumental pairs. The stronger
+  12-to-4 kHz low-pass variant and gentle residual low-frequency shelving are
+  still optional experiments, not implemented treatments.
+- **Keep Regular Stem Blend at its current 3% gate pending offline trials.**
+  Compare 6% and 10% gaps in both pair orders after auditioning coordinated
+  rhythm handoffs: incoming rhythm takes over early, or outgoing rhythm carries
+  until just before incoming rhythm. The current `drums-late`, `rhythm-late`,
+  and `vocals-late` envelopes do not implement those two-sided handoffs. Select
+  a wider live gate only after the mixes are heard and approved.
+- **Review pair-local vocal and instrument treatments.** Vocal phrase spacing,
+  instrumental prominence exchange, and high-frequency/midrange treatment for
+  Regular Stem Blend are not implemented on this branch. Any vocal detector or
+  masking experiment remains observational until a real on-air example is
+  matched to its source windows and listened to; vocal activity alone must not
+  become an automatic rejection gate.
+- **Finish end-to-end acceptance.** Verify a Legacy Blend with Whole Track Beat
+  Grids disabled, then cover source changes, swapped successors, insufficient
+  source coverage, deadline expiry, cancellation/cleanup, and the
+  Stem Beats → independent Stem Blend → normal-transition fallback on the
+  rebuilt station. Review the clip, aired join, treatment details, and Mixing
+  Desk markers together. Unit and synthetic timing coverage does not replace
+  these whole-grid playback checks.
+
+### On-air investigation capture — 2026-12-08
+
+Recorded the back-to-back New Style Stem Beats run `Marvo Ging → Hideaway →
+Killer` after the operator reported that both transitions sounded very odd
+compared with the previous branch. Pair timing, planner and treatment metadata,
+source hashes, and preserved audition/stem artifacts are documented in the
+[investigation record](../investigations/2026-12-08-stembeats-odd-transitions.md).
+The captured evidence does not yet identify a cause.
 
 Keep this plan and all work local until the user asks for a PR update or
 station deployment.

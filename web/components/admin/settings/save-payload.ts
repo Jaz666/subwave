@@ -91,7 +91,6 @@ export function stemsSavePayload(form: FormState) {
       stemsStyle: form.transitions.stemsStyle,
       newStyleStemBlends: form.transitions.newStyleStemBlends,
       newStyleStemBeats: form.transitions.newStyleStemBeats,
-      pairDrain: form.transitions.pairDrain,
       stemBlends: form.transitions.stemBlends,
       pickTimeStems: form.transitions.pickTimeStems,
     },

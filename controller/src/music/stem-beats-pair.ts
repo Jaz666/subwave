@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
 import { hitOf } from './blocklist.js';
 import { getTrack } from './library-db.js';
 import { endingKeyFrom, openingKeyFrom, keyCompat, parseCamelot } from './mix.js';
 import { cachedStemBeatsCues } from './whole-beat-grid.js';
 import { liveStemBeatsTiming, planStemBeatsTempo, type StemBeatsTempoMode } from './stem-beats-tempo.js';
 
-export function planStemBeatsPair(outgoingId: string, incomingId: string) {
+export function planStemBeatsPair(
+  outgoingId: string, incomingId: string, occurrence = JSON.stringify([outgoingId, incomingId]),
+) {
   if (!outgoingId || !incomingId || outgoingId === incomingId) return { outcome: 'unavailable' as const };
   const outgoing = cachedStemBeatsCues(outgoingId);
   const incoming = cachedStemBeatsCues(incomingId);
@@ -55,11 +58,13 @@ export function planStemBeatsPair(outgoingId: string, incomingId: string) {
   }
   const outKey = endingKeyFrom(outTrack.keyRanges, outgoing.grid.durationMs, outTrack.musicalKey);
   const inKey = openingKeyFrom(inTrack.keyRanges, inTrack.musicalKey);
-  const style = parseCamelot(outKey) && parseCamelot(inKey)
-    ? (keyCompat(outKey, inKey) > 0 ? 'long-blend' as const : 'drums-first' as const)
-    : 'short-exchange' as const;
+  // A saved queue occurrence keeps the same recipe across render retries.
+  const slot = createHash('sha256').update(occurrence).digest()[0] & 7;
+  const incompatibleBass = slot >= 6 && parseCamelot(outKey) && parseCamelot(inKey) && keyCompat(outKey, inKey) === 0;
+  const style = slot >= 6 && !incompatibleBass ? 'bass-swap' as const : 'short-exchange' as const;
+  const brightness = !incompatibleBass && (slot < 4 || slot === 7);
   return {
-    outcome: 'ready' as const, style,
+    outcome: 'ready' as const, style, brightness,
     timing: candidate.timing, tempo: candidate.tempo,
     outgoing: { trackId: outgoingId, revision: outgoing.revision, source: outgoing.grid.source, cue: candidate.outCue },
     incoming: { trackId: incomingId, revision: incoming.revision, source: incoming.grid.source, cue: candidate.inCue },

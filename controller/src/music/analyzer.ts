@@ -1299,10 +1299,10 @@ const readsStream = (body: Record<string, unknown>) => readsWholeFile(body) || b
 // request keeps the caller's deadline as given, shorter than the pass's
 // included (a pick-time separation's own budget, and the tests that shorten
 // it), else the pass's.
-export function analyzeRequestTimeoutMs(body: object, callerDeadlineMs?: number): number {
+export function analyzeRequestTimeoutMs(body: object, callerTimeoutMs?: number): number {
   return readsStream(body as Record<string, unknown>)
-    ? Math.max(config.analyzer.requestTimeoutMs, config.analyzer.wholeFileTimeoutMs, callerDeadlineMs ?? 0)
-    : callerDeadlineMs ?? config.analyzer.requestTimeoutMs;
+    ? Math.max(config.analyzer.requestTimeoutMs, config.analyzer.wholeFileTimeoutMs, callerTimeoutMs ?? 0)
+    : callerTimeoutMs ?? config.analyzer.requestTimeoutMs;
 }
 export type FacetAnswerStatus = 'ok' | 'unmeasurable' | 'unavailable' | 'failed';
 
@@ -1415,33 +1415,62 @@ export function parseFacetAnswer(msg: WorkerMessage): FacetAnalysis {
 
 async function rawFacetRequest(
   body: Record<string, unknown>,
-  deadlineMs?: number,
+  { timeoutMs, deadlineMs }: { timeoutMs?: number; deadlineMs?: number } = {},
 ): Promise<WorkerMessage> {
-  const backend = await resolveBackend();
-  if (!backend) throw new Error('no analysis backend available');
-  const timeoutMs = analyzeRequestTimeoutMs(body, deadlineMs);
+  const remainingMs = () => {
+    const remaining = deadlineMs === undefined ? Infinity : deadlineMs - Date.now();
+    if (remaining < 1) throw new Error('analyze request timed out');
+    return remaining;
+  };
+  const readyBackend = async () => {
+    const backend = await resolveBackend();
+    remainingMs();
+    if (!backend) throw new Error('no analysis backend available');
+    if (backend === 'local' && !ready) await startWorker();
+    return backend;
+  };
+  let backend: 'sidecar' | 'local';
+  if (deadlineMs === undefined) {
+    backend = await readyBackend();
+  } else {
+    const startupBudget = remainingMs();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      backend = await Promise.race([
+        readyBackend(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('analyze request timed out')), startupBudget);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  // A pair deadline also covers backend startup and must beat the stream floor.
+  const requestTimeoutMs = deadlineMs === undefined
+    ? analyzeRequestTimeoutMs(body, timeoutMs)
+    : Math.min(timeoutMs ?? Infinity, remainingMs());
   let msg: WorkerMessage;
   if (backend === 'sidecar') {
     const res = await fetchWithTimeout(`${_sidecarBase}/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      timeoutMs,
+      timeoutMs: requestTimeoutMs,
       bodyDeadline: true,
       retryStaleSocket: true,
     });
     if (!res.ok) return sidecarFailure(res);
     msg = (await res.json()) as WorkerMessage;
   } else {
-    if (!ready) await startWorker();
-    msg = await localRequestRaw(body, timeoutMs);
+    msg = await localRequestRaw(body, requestTimeoutMs);
   }
   if (!msg.ok) throw new Error(msg.error || 'analysis failed');
   return msg;
 }
 
-async function facetRequest(body: Record<string, unknown>, deadlineMs?: number): Promise<FacetAnalysis> {
-  return parseFacetAnswer(await rawFacetRequest(body, deadlineMs));
+async function facetRequest(body: Record<string, unknown>, timeoutMs?: number): Promise<FacetAnalysis> {
+  return parseFacetAnswer(await rawFacetRequest(body, { timeoutMs }));
 }
 
 export type BeatGridDevice = 'auto' | 'cpu' | 'gpu';
@@ -1452,8 +1481,9 @@ export async function requestWholeBeatGrid(
   cachedSource?: BeatGridSource,
   device: BeatGridDevice = 'cpu',
   localPath?: string,
+  deadlineMs?: number,
 ): Promise<WorkerFacetAnswer | undefined> {
-  if (!await resolveBackend()) return { status: 'unavailable', reason: 'The analyzer is not ready. Try again shortly.' };
+  if (deadlineMs === undefined && !await resolveBackend()) return { status: 'unavailable', reason: 'The analyzer is not ready. Try again shortly.' };
   const body = {
     ...(localPath ? { path: localPath, complete: true } : { url: subsonic.getRawStreamUrl(songId) }),
     facets: [facet],
@@ -1463,19 +1493,19 @@ export async function requestWholeBeatGrid(
   };
   let result: WorkerMessage;
   try {
-    result = await rawFacetRequest(body);
+    result = await rawFacetRequest(body, { deadlineMs });
   } catch (err) {
     if (!localPath || !(err instanceof AnalyzerPathUnavailableError)) throw err;
-    result = await rawFacetRequest({ ...body, path: undefined, complete: undefined, url: subsonic.getRawStreamUrl(songId) });
+    result = await rawFacetRequest({ ...body, path: undefined, complete: undefined, url: subsonic.getRawStreamUrl(songId) }, { deadlineMs });
   }
   return result.facets?.[facet];
 }
 
-export async function requestStemBeatsCues(songId: string, grid: WholeTrackBeatGrid): Promise<WorkerFacetAnswer | undefined> {
+export async function requestStemBeatsCues(songId: string, grid: WholeTrackBeatGrid, deadlineMs?: number): Promise<WorkerFacetAnswer | undefined> {
   const result = await rawFacetRequest({
     url: subsonic.getRawStreamUrl(songId), facets: ['stem_beats_cues'],
     whole_beat_grid_opt_in: true, stem_beats_grid: grid,
-  });
+  }, { deadlineMs });
   return result.facets?.stem_beats_cues;
 }
 
@@ -1485,17 +1515,21 @@ export interface StemBeatsWindowRequest {
   endSample: number;
   source: BeatGridSource;
   destination: string;
+  originalEdgeSamples?: number;
 }
 
-export async function requestStemBeatsWindow(songId: string, window: StemBeatsWindowRequest, timeoutMs: number) {
+export async function requestStemBeatsWindow(songId: string, window: StemBeatsWindowRequest, deadlineMs: number) {
   const result = await rawFacetRequest({
     url: subsonic.getRawStreamUrl(songId), facets: ['stem_beats_window'], stem_beats_window: window,
-  }, timeoutMs);
+  }, { deadlineMs });
   return result.facets?.stem_beats_window;
 }
 
-export async function requestStemBeatsAudition(request: Record<string, unknown>, timeoutMs = 120_000) {
-  const result = await rawFacetRequest({ facets: ['stem_beats_audition'], stem_beats_audition: request }, Date.now() + timeoutMs);
+export async function requestStemBeatsAudition(request: Record<string, unknown>, deadlineMs: number) {
+  const result = await rawFacetRequest(
+    { facets: ['stem_beats_audition'], stem_beats_audition: request },
+    { deadlineMs, timeoutMs: 120_000 },
+  );
   return result.facets?.stem_beats_audition;
 }
 

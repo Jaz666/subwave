@@ -54,6 +54,7 @@ class StemBeatsCueTests(unittest.TestCase):
 
     def test_extraction_separates_only_the_verified_window(self):
         import librosa
+        import soundfile as sf
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as folder:
@@ -67,7 +68,7 @@ class StemBeatsCueTests(unittest.TestCase):
             destination = workspace / "tail"
             destination.mkdir()
             window = dict(side="tail", startSample=1000, endSample=20348, source=source,
-                          destination=str(destination))
+                          destination=str(destination), originalEdgeSamples=600)
             request = dict(path=str(path), complete=True, facets=["stem_beats_window"], stem_beats_window=window)
 
             def separate(audio):
@@ -90,7 +91,39 @@ class StemBeatsCueTests(unittest.TestCase):
                 result = extract()
                 self.assertEqual(result["status"], "ok", result)
                 self.assertEqual(result["data"]["stem_beats_window"]["source"], source)
-                self.assertEqual(len(list(destination.glob("*.flac"))), 4)
+                evidence = result["data"]["stem_beats_window"]
+                self.assertGreaterEqual(evidence["sourceMs"], 0)
+                self.assertGreaterEqual(evidence["extractionMs"], 0)
+                edge = sf.info(destination / "original-edge.flac")
+                self.assertEqual((edge.frames, edge.channels, edge.samplerate), (600, 2, worker.DEMUCS_SR))
+                self.assertEqual(len(list(destination.glob("tail-*.flac"))), 4)
+
+
+    def test_render_accepts_handover_at_outgoing_end(self):
+        import soundfile as sf
+        from stem_beats_audition import render
+
+        sr = worker.DEMUCS_SR
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            (workspace / ".subwave-stembeats").touch()
+            for side, count, edge in (("tail", 3 * sr, round(.55 * sr)), ("head", 4 * sr, 2 * sr)):
+                directory = workspace / side
+                directory.mkdir()
+                for name in ("drums", "bass", "other", "vocals"):
+                    sf.write(directory / f"{side}-{name}.flac", np.full((count, 2), .05), sr)
+                sf.write(directory / "original-edge.flac", np.full((edge, 2), .125), sr)
+            result = render({
+                "timing": dict(sampleRate=sr, clipFrames=5 * sr, incomingEntryFrame=sr,
+                               handoverFrame=3 * sr, outgoingEndFrame=3 * sr,
+                               releaseStartFrame=3 * sr, releaseEndFrame=3 * sr,
+                               incomingRate=1, incomingResumeSample=4 * sr, tempoPeriodSeconds=.5),
+                "outgoing": dict(directory=str(workspace / "tail"), startSample=0, endSample=3 * sr),
+                "incoming": dict(directory=str(workspace / "head"), startSample=0, endSample=4 * sr),
+                "output": str(workspace / "audition.wav"),
+                "mix_style": "short-exchange",
+            })
+            self.assertEqual(sf.info(result["path"]).frames, 5 * sr)
 
 
 if __name__ == "__main__":

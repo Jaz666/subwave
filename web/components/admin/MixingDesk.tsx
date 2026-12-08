@@ -41,7 +41,7 @@ type DeskTrack = {
   endedAt?: string;
   airsAt?: string;
   stemSeam?: boolean;
-  stemBeats?: boolean;
+  stemBeatsIn?: boolean;
 };
 type DeskSegment = { id: string; label: string; startAt: number; duration: number; color: Rgb };
 type EventMarker = { kind: 'speech' | 'jingle' | 'bed' | 'transition'; at: number; duration: number; label: string; estimated?: boolean };
@@ -362,7 +362,7 @@ export default function MixingDesk() {
       if (!track.stemSeam || !track.startedAt) continue;
       const at = Date.parse(track.startedAt) + leadMs;
       if (Number.isFinite(at) && at >= timelineStart && at <= timelineEnd) {
-        result.push({ kind: 'transition', at, duration: 0, label: track.stemBeats ? 'Stem Beats' : 'Stem Blend' });
+        result.push({ kind: 'transition', at, duration: 0, label: track.stemBeatsIn ? 'Stem Beats' : 'Stem Blend' });
       }
     }
     if (activeTransition && trackStartedAt != null) {
@@ -374,8 +374,8 @@ export default function MixingDesk() {
     return result.filter(marker => Number.isFinite(marker.at));
   }, [activeTransition, events.data, leadMs, next, nextStart, nextTransition, session.messages, state.history, timelineEnd, timelineStart, trackStartedAt]);
 
-  const currentTransitionBeats = activeTransition?.kind === 'stem-beats' || (current?.stemBeats === true && !activeTransition);
-  const nextTransitionBeats = nextTransition?.kind === 'stem-beats' || (next?.stemSeam === true && next?.stemBeats === true);
+  const currentTransitionBeats = activeTransition?.kind === 'stem-beats' || (current?.stemBeatsIn === true && !activeTransition);
+  const nextTransitionBeats = nextTransition?.kind === 'stem-beats' || (next?.stemSeam === true && next?.stemBeatsIn === true);
   const transitionLabel = activeTransition ? `${transitionName(activeTransition)} transition is playing`
     : nextTransition ? `${transitionName(nextTransition)} transition armed for this pair`
       : next ? 'Normal transition' : 'Waiting for the next track';

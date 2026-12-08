@@ -801,31 +801,25 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
                         } : f)}
                       />
                     </div>
-                    <div className="field-hint">Legacy keeps the upstream options below. New Style uses shared Beat This grids and Stem Beats preparation.</div>
+                    <div className="field-hint">Legacy keeps the upstream options below. New Style uses shared Beat This grids for Stem Blend and Stem Beats.</div>
                   </div>
 
-                  <div className="field">
-                    <Label>Pair-aware transitions</Label>
-                    <div className="flex items-center gap-2">
-                      <Seg
-                        options={[
-                          { id: 'on', label: 'On' },
-                          { id: 'off', label: 'Off' },
-                        ]}
-                        value={form.transitions.pairDrain ? 'on' : 'off'}
-                        onChange={id =>
-                          setForm(f =>
-                            f ? { ...f, transitions: { ...f.transitions, pairDrain: id === 'on' } } : f,
-                          )
-                        }
-                      />
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
+                    <div className="field">
+                      <Label>Stem Blend</Label>
+                      <div className="flex items-center gap-2">
+                        <Seg
+                          options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                          value={form.transitions.newStyleStemBlends ? 'on' : 'off'}
+                          onChange={id => setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, newStyleStemBlends: id === 'on' },
+                          } : f)}
+                        />
+                      </div>
+                      <div className="field-hint">Blends instruments across compatible tracks using shared Beat This grids. When both options are on, Stem Beats gets the first attempt.</div>
                     </div>
-                    <div className="field-hint">
-                      Holds each pick until its successor is known, so DJ-mode crossfades are
-                      sized for the actual pair instead of a blind default. Off reverts to the
-                      historical eager hand-off. Applies live; no restart.
-                    </div>
-                  </div>
+                  )}
 
                   {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
                     <div className="field">

@@ -269,6 +269,89 @@ def natural_finish_grid_cues(y, sr, beats, downbeats, grid=None):
     return unique[:8], dict(reason='Natural finish on the supported terminal grid',
                             candidates=evidence)
 
+
+def independent_rhythm_incoming(y, sr, beats, downbeats, duration):
+    """Recover an opening cue only when Librosa independently supports its grid."""
+    import librosa
+    import numpy as np
+
+    windows, _ = stable_beat_windows(beats, downbeats)
+    if not windows:
+        return []
+    preferred_bpm = float(np.median([window['bpm'] for window in windows[:8]]))
+    hop = 256
+    percussive = librosa.effects.percussive(y, margin=3, hop_length=hop)
+    onset = librosa.onset.onset_strength(y=percussive, sr=sr, hop_length=hop)
+    downbeat_indices = np.searchsorted(beats, downbeats)
+    exact = ((downbeat_indices < len(beats))
+             & (np.abs(beats[np.minimum(downbeat_indices, len(beats) - 1)] - downbeats) < .02))
+    cues = []
+
+    for bpm in (preferred_bpm, preferred_bpm / 2, preferred_bpm * 2):
+        if not 60 <= bpm <= 190:
+            continue
+        _, frames = librosa.beat.beat_track(onset_envelope=onset, sr=sr, hop_length=hop, bpm=bpm)
+        independent = librosa.frames_to_time(frames, sr=sr, hop_length=hop)
+        for window in windows:
+            grid = beats[(beats >= window['start_seconds']) & (beats <= window['end_seconds'])]
+            other = independent[(independent >= window['start_seconds']) & (independent <= window['end_seconds'])]
+            if len(grid) < 16 or len(other) < 16:
+                continue
+            independent_bpm = 60 / float(np.median(np.diff(other)))
+            relation = min(abs(independent_bpm / (window['bpm'] * factor) - 1) for factor in (.5, 1., 2.))
+            if relation > .02:
+                continue
+            slow, fast = (other, grid) if independent_bpm < window['bpm'] else (grid, other)
+            indices = np.searchsorted(fast, slow)
+            errors = np.minimum(abs(slow - fast[np.clip(indices, 0, len(fast) - 1)]),
+                                abs(slow - fast[np.clip(indices - 1, 0, len(fast) - 1)]))
+            tolerance = min(.08, .2 * 60 / max(independent_bpm, window['bpm']))
+            if np.mean(errors <= tolerance) < .8 or np.percentile(errors, 95) > tolerance:
+                continue
+
+            phase_downbeats = downbeats[exact & (downbeat_indices >= window['start_index'])
+                                        & (downbeat_indices <= window['end_index'])
+                                        & (downbeat_indices % 4 == window['downbeat_phase'])]
+            if not len(phase_downbeats):
+                continue
+            period = 60 / window['bpm']
+            bar = 4 * period
+            anchor = float(phase_downbeats[0])
+            first_downbeat = float(downbeats[0])
+            bars_back = round((anchor - first_downbeat) / bar)
+            origin = None
+            projected = anchor - bars_back * bar
+            if bars_back > 0 and abs(projected - first_downbeat) <= max(.08, .12 * period):
+                origin = projected
+            else:
+                bars_back = round(anchor / bar)
+                projected = anchor - bars_back * bar
+                if bars_back > 0 and 0 <= projected <= max(.08, .12 * period):
+                    origin = projected
+            if origin is None:
+                continue
+            if not len(beats) or abs(float(beats[0]) - origin) > max(.2, .5 * period):
+                continue
+
+            for bars in (8, 16):
+                source = origin + bars * bar
+                if (source + 8 * period >= duration or source >= 130 - TAIL_SECONDS * 1.08 - .05
+                        or np.min(abs(beats - source)) > .08):
+                    continue
+                observed = beats[(beats >= origin - .08) & (beats <= source + .06)]
+                ordinals = np.rint((observed - origin) / period)
+                residual = np.abs(observed - (origin + ordinals * period))
+                if len(observed) < bars * 4 * .9 or np.mean(residual < .06) < .8:
+                    continue
+                cues.append(dict(sourceSeconds=float(source), bpm=float(window['bpm']),
+                    strength=float(window['downbeat_phase_support']), reason='opening', phraseBars=bars,
+                    barNumber=bars, timingSource='fitted-grid', phraseStartSeconds=origin,
+                    timingValidated=True))
+            if cues:
+                return sorted(cues, key=lambda cue: cue['sourceSeconds'])
+    return []
+
+
 def cues_from_whole_grid(grid, source, audio, sr):
     """Use the library grid as evidence for this exact recording."""
     from beat_this_grid import PREPROCESSING_VERSION, SMALL0_SHA256, validate_grid
@@ -293,9 +376,12 @@ def cues_from_whole_grid(grid, source, audio, sr):
     if len(beats) < 64 or len(bars) < 8:
         return {"incoming": [], "outgoing": []}
     fitted = fitted_passages(audio, sr, beats, bars)
+    incoming = fitted['incoming'][:8]
+    if not incoming:
+        incoming = independent_rhythm_incoming(audio, sr, beats, bars, duration)
     outgoing = fitted["outgoing"]
     terminal, _ = natural_finish_grid_cues(audio, sr, beats, bars, fitted["grid"])
     for cue in terminal:
         if all(abs(cue["sourceSeconds"] - other["sourceSeconds"]) > 1 for other in outgoing):
             outgoing.append(cue)
-    return {"incoming": fitted["incoming"][:8], "outgoing": outgoing[:8]}
+    return {"incoming": incoming[:8], "outgoing": outgoing[:8]}

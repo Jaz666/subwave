@@ -12,7 +12,7 @@ import { stemBeatsDanceGenres } from './stem-beats-eligibility.js';
 // validate the complete source fingerprint before accepting a grid.
 const currentGrid = `g.track_id IS NOT NULL AND (t.file_size IS NULL OR t.file_size = g.source_bytes)`;
 const libraryRows = 'FROM tracks t LEFT JOIN whole_track_beat_grids g ON g.track_id = t.id';
-type Counts = { total: number; whole: number; legacy: number };
+type Counts = { total: number; whole: number; legacy: number; blendOutgoing: number };
 let counts: Counts | null = null;
 let countsExpire = 0;
 let countsNonce = '';
@@ -27,6 +27,7 @@ type Backfill = {
   skipped: number;
   failed: number;
   prepareCues: boolean;
+  prepareBlend: boolean;
   cuesPrepared: number;
   noCues: number;
   cueSkipped: number;
@@ -44,10 +45,14 @@ async function readBeatGridCounts() {
   const db = getDb();
   const nonce = getDbNonce();
   if (!db) return;
-  const next: Counts = { total: 0, whole: 0, legacy: 0 };
+  const next: Counts = { total: 0, whole: 0, legacy: 0, blendOutgoing: 0 };
   const window = db.prepare('SELECT rowid FROM tracks WHERE rowid > ? ORDER BY rowid LIMIT 64').pluck();
   const tally = db.prepare(`SELECT count(*) AS total,
       count(CASE WHEN ${currentGrid} AND g.status = 'ready' THEN 1 END) AS whole,
+      count(CASE WHEN ${currentGrid} AND g.status = 'ready' AND coalesce(t.duration_sec, 0) > 0
+        AND coalesce(CASE WHEN json_valid(t.outro_json) THEN json_extract(t.outro_json, '$.startMs') END, 0) > 0
+        AND json_extract(CASE WHEN json_valid(t.outro_json) THEN t.outro_json ELSE '{}' END, '$.startMs') < t.duration_sec * 1000
+        THEN 1 END) AS blendOutgoing,
       count(CASE WHEN json_array_length(CASE WHEN json_valid(t.bars_json) THEN t.bars_json END) > 0
         OR json_array_length(CASE WHEN json_valid(t.outro_json) THEN t.outro_json END, '$.bars') > 0 THEN 1 END) AS legacy
       ${libraryRows} WHERE t.rowid > ? AND t.rowid <= ?`);
@@ -61,6 +66,7 @@ async function readBeatGridCounts() {
     next.total += chunk.total;
     next.whole += chunk.whole;
     next.legacy += chunk.legacy;
+    next.blendOutgoing += chunk.blendOutgoing;
     compactLegacyWholeBeatGridRows(from, to);
     from = to;
   }
@@ -75,12 +81,13 @@ export function beatGridStatus() {
       .catch(error => console.warn('[beat-grid] coverage count failed', error))
       .finally(() => { counting = null; });
   }
+  const transitions = settings.get().transitions;
+  const newStyle = transitions.stemsEnabled !== false && transitions.stemsStyle === 'new-style';
   return {
     enabled: wholeBeatGridEnabled(), paused: settings.get().audio.beatGridBackgroundPaused,
     pickTimeDevice: settings.get().audio.beatGridPickTimeDevice,
-    prepareCues: settings.get().transitions.stemsEnabled !== false
-      && settings.get().transitions.stemsStyle === 'new-style'
-      && settings.get().transitions.newStyleStemBeats === true,
+    prepareCues: newStyle && transitions.newStyleStemBeats === true,
+    prepareBlend: newStyle && transitions.newStyleStemBlends === true,
     counts: countsNonce === getDbNonce() ? counts : null, job,
   };
 }
@@ -115,6 +122,9 @@ export function startBeatGridBackfill(
   const prepareCues = settings.get().transitions.stemsEnabled !== false
     && settings.get().transitions.stemsStyle === 'new-style'
     && settings.get().transitions.newStyleStemBeats === true;
+  const prepareBlend = settings.get().transitions.stemsEnabled !== false
+    && settings.get().transitions.stemsStyle === 'new-style'
+    && settings.get().transitions.newStyleStemBlends === true;
   if ((selectedScan || cuesOnly) && !prepareCues) return false;
   const cueMissing = `(${currentGrid}) AND g.status = 'ready'
     AND NOT EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision)`;
@@ -127,7 +137,7 @@ export function startBeatGridBackfill(
   const run: Backfill = {
     kind: cuesOnly ? 'stem-beats' : selectedScan ? 'stem-beats-selection' : 'beat-grid',
     status: 'running', total: 0, ready: 0, sparse: 0, skipped: 0, failed: 0,
-    prepareCues, cuesPrepared: 0, noCues: 0, cueSkipped: 0, cueFailed: 0, cueError: null,
+    prepareCues, prepareBlend, cuesPrepared: 0, noCues: 0, cueSkipped: 0, cueFailed: 0, cueError: null,
     waiting: false, paused: false, device: null, fallbackReason: null, error: null,
   };
   job = run;
@@ -170,7 +180,7 @@ export function startBeatGridBackfill(
       }
       if (!selected && limit > 0) ids.length = Math.min(ids.length, limit);
       run.total = ids.length;
-      log?.('analyze', `${cuesOnly ? 'Stem Beats cue preparation' : selectedScan ? 'Selected Stem Beats prep' : 'Beat grid backfill'}: ${run.total} track(s)${prepareCues && !cuesOnly ? ' with Stem Beats cue preparation' : ''}`);
+      log?.('analyze', `${cuesOnly ? 'Stem Beats cue preparation' : selectedScan ? 'Selected transition prep' : 'Transition-data backfill'}: ${run.total} track(s)${prepareCues && !cuesOnly ? ' with Stem Beats cue preparation' : ''}${prepareBlend && !cuesOnly ? ' with Stem Blend grid support' : ''}`);
       for (const id of ids) {
         while (run.status === 'running') {
           if (db !== getDb() || nonce !== getDbNonce() || !wholeBeatGridEnabled()) {
@@ -334,11 +344,11 @@ export function startBeatGridBackfill(
       run.status = cancelled ? 'cancelled' : 'complete';
       log?.('analyze', run.kind === 'stem-beats'
         ? `Stem Beats cue job ${run.status}: ${run.cuesPrepared} cue-ready, ${run.noCues} no cues, ${run.cueSkipped} skipped, ${run.cueFailed} failed`
-        : `Beat grid job ${run.status}: ${run.ready} ready, ${run.sparse} sparse, ${run.skipped} skipped, ${run.failed} failed${run.prepareCues ? `; Stem Beats cues ${run.cuesPrepared} ready, ${run.noCues} empty, ${run.cueSkipped} skipped, ${run.cueFailed} failed` : ''}`);
+        : `Transition-data job ${run.status}: ${run.ready} grids ready, ${run.sparse} sparse, ${run.skipped} skipped, ${run.failed} failed${run.prepareCues ? `; Stem Beats cues ${run.cuesPrepared} ready, ${run.noCues} empty, ${run.cueSkipped} skipped, ${run.cueFailed} failed` : ''}${run.prepareBlend ? '; Stem Blend timing uses the shared whole-track grids and saved acoustic outro cues' : ''}`);
     } catch (error) {
       run.status = 'failed';
       run.error = error instanceof Error ? error.message : 'Library preparation failed.';
-      log?.('warn', `${run.kind === 'stem-beats' ? 'Stem Beats cue' : 'Beat grid'} job failed: ${run.error}`);
+      log?.('warn', `${run.kind === 'stem-beats' ? 'Stem Beats cue' : 'Transition-data'} job failed: ${run.error}`);
     } finally {
       run.waiting = false;
       countsExpire = 0;

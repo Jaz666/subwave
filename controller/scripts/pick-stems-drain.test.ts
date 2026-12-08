@@ -35,7 +35,8 @@ const { config } = await import('../src/config.js');
 await settings.load();
 await settings.update({
   personas: settings.get().personas.map(p => ({ ...p, djMode: true })),
-  transitions: { pairDrain: true, stemBlends: true, pickTimeStems: true },
+  // A saved off value from an older controller still uses the DJ-mode pair drain.
+  transitions: { pairDrain: false, stemBlends: true, pickTimeStems: true },
 });
 
 // Liquidsoap's poll: consume next.txt as it lands, so back-to-back handoffs

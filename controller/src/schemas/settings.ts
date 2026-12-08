@@ -817,9 +817,7 @@ export const transitionsPatchSchema = settingsBlockOf({
   stemsEnabled: settingsBoolLike(),
   stemsStyle: settingsStrictOneOf(['legacy', 'new-style'] as const, 'transitions.stemsStyle must be legacy or new-style'),
   newStyleStemBlends: settingsBoolLike(),
-  // stemBlends is documented as needing pairDrain, but that dependency is
-  // resolved at drain time in broadcast/drain-policy.ts and has never been a
-  // save-time refusal. Do not add one here.
+  // Accept the old setting for compatibility with older clients.
   pairDrain: settingsBoolLike(),
   stemBlends: settingsBoolLike(),
   newStyleStemBeats: settingsStrictOneOf([true, false], 'transitions.newStyleStemBeats must be true or false'),

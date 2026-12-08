@@ -4656,8 +4656,10 @@ def stem_beats_window_facet(librosa, req):
     side, start, end = (window.get(k) for k in ("side", "startSample", "endSample"))
     source = window.get("source")
     destination = window.get("destination")
+    edge_samples = window.get("originalEdgeSamples", 0)
     if (side not in ("head", "tail") or type(start) is not int or type(end) is not int
             or not 0 <= start < end <= 1200 * DEMUCS_SR or end - start > 120 * DEMUCS_SR
+            or type(edge_samples) is not int or not 0 <= edge_samples <= min(end - start, 8 * DEMUCS_SR)
             or not isinstance(source, dict) or source.get("complete") is not True
             or not isinstance(destination, str) or not os.path.isabs(destination)
             or os.path.basename(destination) != side):
@@ -4669,6 +4671,7 @@ def stem_beats_window_facet(librosa, req):
     owned = False
     path = None
     try:
+        started = time.perf_counter()
         if req.get("path") and req.get("complete") is True:
             path = req["path"]
         elif req.get("url"):
@@ -4677,6 +4680,8 @@ def stem_beats_window_facet(librosa, req):
             return _failed("Stem Beats requires a complete recording")
         if source_fingerprint(path, True) != source:
             return _failed("Stem Beats source differs from the planned recording")
+        source_ms = round((time.perf_counter() - started) * 1000)
+        started = time.perf_counter()
         counted = extract_window_by_count(path, start / DEMUCS_SR, (end - start) / DEMUCS_SR)
         try:
             audio, sr = load_audio(librosa, counted, sr=DEMUCS_SR, mono=False)
@@ -4687,6 +4692,9 @@ def stem_beats_window_facet(librosa, req):
         detector = get_vocal_detector(force=True)
         if detector is None:
             return _unavailable("Demucs unavailable")
+        original_edge = None
+        if edge_samples:
+            original_edge = (audio[:, :edge_samples] if side == "tail" else audio[:, -edge_samples:]).copy()
         stems = detector.separate(audio)
         if set(stems) != {"drums", "bass", "other", "vocals"} or any(
                 np.shape(data) != np.shape(audio) or not np.isfinite(data).all() for data in stems.values()):
@@ -4699,9 +4707,13 @@ def stem_beats_window_facet(librosa, req):
             # A timed-out caller may have removed the workspace. Never recreate it.
             with shared_output(os.path.join(destination, f"{side}-{name}.flac")) as tmp:
                 sf.write(tmp, data.T, DEMUCS_SR, subtype="PCM_16", format="FLAC")
+        if original_edge is not None:
+            with shared_output(os.path.join(destination, "original-edge.flac")) as tmp:
+                sf.write(tmp, original_edge.T, DEMUCS_SR, subtype="PCM_16", format="FLAC")
         return _ok({"stem_beats_window": {
             "side": side, "startSample": start, "endSample": end, "source": source,
             "sampleRate": DEMUCS_SR, "model": DEMUCS_MODEL,
+            "sourceMs": source_ms, "extractionMs": round((time.perf_counter() - started) * 1000),
         }})
     except Exception as exc:  # noqa: BLE001 — optional preparation may fail independently
         return _failed(exc)
@@ -4913,7 +4925,8 @@ def main():
             continue
         url = req.get("url")
         path = req.get("path")
-        if not url and not path:
+        facets = req.get("facets")
+        if not url and not path and facets != ["stem_beats_audition"]:
             emit({"id": rid, "ok": False, "error": "missing url or path"})
             continue
         try:
@@ -4925,7 +4938,7 @@ def main():
             # get_vocal_detector; _model_lock is what keeps an unload from
             # racing this request.
             heavy_before = _heavy_last_used
-            if req.get("facets") is not None:
+            if facets is not None:
                 with _model_lock:
                     result = analyze_facet_request(librosa, req)
                     if _heavy_last_used != heavy_before:

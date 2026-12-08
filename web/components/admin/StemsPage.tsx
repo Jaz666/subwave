@@ -37,6 +37,8 @@ type Job = {
   cueSkipped: number;
   cueFailed: number;
   cueError: string | null;
+  lastGridMs?: number | null;
+  lastCueMs?: number | null;
   waiting: boolean;
   paused: boolean;
   device: 'cpu' | 'gpu' | null;
@@ -44,7 +46,14 @@ type Job = {
   error: string | null;
 };
 
-type BeatGridStatus = { enabled: boolean; prepareCues: boolean; job: Job | null };
+type BeatGridStatus = {
+  enabled: boolean;
+  prepareCues: boolean;
+  job: Job | null;
+  latestStemPreparation?: { kind?: 'stem-blend' | 'stem-beats'; sourceMs: number | null; extractionMs: number | null; renderMs: number } | null;
+};
+
+const formatMs = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
 export default function StemsPage() {
   const { adminFetch, hydrated, needsAuth } = useAdminAuth();
@@ -72,6 +81,7 @@ export default function StemsPage() {
     request: (fetcher, signal) => adminJson(fetcher, '/library/stem-beats/candidates', undefined, signal), toastOnError: false,
   });
   const activeJob = grids.data?.job;
+  const latestPrep = grids.data?.latestStemPreparation;
   const jobRunning = activeJob?.status === 'running' || activeJob?.status === 'cancelling';
   const candidateRows = candidates.data?.tracks ?? [];
   const scannedRows = candidateRows.filter(item => item.scanned);
@@ -133,6 +143,13 @@ export default function StemsPage() {
           </div>
         </div>
 
+        {latestPrep && <p className="text-xs text-muted">
+          Last {latestPrep.kind === 'stem-beats' ? 'Stem Beats' : 'Stem Blend'} render
+          {latestPrep.sourceMs != null && ` · Source ${formatMs(latestPrep.sourceMs)}`}
+          {latestPrep.extractionMs != null && ` · Extraction ${formatMs(latestPrep.extractionMs)}`}
+          {` · Render ${formatMs(latestPrep.renderMs)}`}
+        </p>}
+
         {!beatsOn ? <p className="text-sm text-muted">Turn on Stem Beats in <Link className="underline underline-offset-4" href={stemsSettingsUrl}>Stems settings</Link> to prepare cues.</p> : <>
           {grids.isError && <p role="alert" className="text-sm text-destructive">Beat Grid job status is unavailable.</p>}
           {grids.data && !grids.data.enabled && <p className="text-sm text-muted">Enable whole-track Beat This grids in Library Tagging before preparing Stem Beats cues.</p>}
@@ -146,6 +163,8 @@ export default function StemsPage() {
               ? <span>{activeJob.cuesPrepared + activeJob.noCues + activeJob.cueSkipped + activeJob.cueFailed} / {activeJob.total} · {activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} skipped · {activeJob.cueFailed} failed</span>
               : <span>{activeJob.ready + activeJob.sparse + activeJob.skipped + activeJob.failed} / {activeJob.total} · {activeJob.ready} ready · {activeJob.sparse} sparse · {activeJob.skipped} skipped · {activeJob.failed} failed</span>}
             {activeJob.prepareCues && activeJob.kind !== 'stem-beats' && <span>{activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} not eligible · {activeJob.cueFailed} cue failures</span>}
+            {activeJob.lastGridMs != null && <span>Last grid prep {formatMs(activeJob.lastGridMs)}</span>}
+            {activeJob.lastCueMs != null && <span>Last cue fit {formatMs(activeJob.lastCueMs)}</span>}
             {activeJob.device && <span>Last grid on {activeJob.device === 'gpu' ? 'CUDA' : 'CPU'}</span>}
             {activeJob.cueError && <span>Stem Beats cue preparation paused: {activeJob.cueError}</span>}
             {activeJob.error && <span>{activeJob.error}</span>}

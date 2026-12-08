@@ -8,13 +8,16 @@ import { stemBeatsEnabled } from './regular-stem-mode.js';
 import * as analyzer from '../music/analyzer.js';
 import * as loudness from '../music/loudness.js';
 import { planStemBeatsPair } from '../music/stem-beats-pair.js';
-import { withStemBeatsWindows, type StemBeatsPreview } from '../music/stem-beats-extraction.js';
+import { stemPreparationTiming, withStemBeatsWindows, type StemBeatsPreview, type StemPreparationTiming } from '../music/stem-beats-extraction.js';
 import { bulkPassRunning } from '../music/tagger-lock.js';
 import { separationInFlight } from './pick-stems.js';
 import { renderStandsDown } from './pick-stems-policy.js';
 import { HARD_DEADLINE_SEC } from './drain-policy.js';
 import { clipSeamCues } from './stem-seam.js';
 import { claimAnalyzerJob, releaseAnalyzerJob } from '../music/analyzer-job-slot.js';
+
+type ReadyPair = Extract<ReturnType<typeof planStemBeatsPair>, { outcome: 'ready' }>;
+export type StemBeatsPlayback = Pick<ReadyPair, 'timing' | 'tempo' | 'style' | 'brightness'> & { gainsDb: [number, number] };
 
 export type StemBeatsTrack = loudness.LoudnessTrack & { title?: string | null; gainDb?: number };
 
@@ -23,10 +26,15 @@ export async function maybeRenderStemBeats(
   incoming: StemBeatsTrack,
   remainingSec: number | null,
   log?: (kind: 'mix' | 'warn', message: string) => void,
-): Promise<{ clipPath: string; clipSec: number; outCueSec: number; inCueSec: number; preview: StemBeatsPreview } | null> {
-  const s = settings.get();
+  opts: {
+    occurrence?: string;
+    pairStillAdjacent?: () => boolean;
+    outTrimEndSec?: number | null;
+    outCueInSec?: number | null;
+  } = {},
+): Promise<{ clipPath: string; clipSec: number; outCueSec: number; inCueSec: number; preview: StemBeatsPreview; beatsPlayback: StemBeatsPlayback; prepTiming: StemPreparationTiming } | null> {
   if (!stemBeatsEnabled()
-      || s.transitions.pairDrain === false || !settings.getEffectivePersona()?.djMode
+      || !settings.getEffectivePersona()?.djMode
       || !outgoing.id || !incoming.id || remainingSec == null || bulkPassRunning()) return null;
   const pairLabel = `${outgoing.title || outgoing.id} → ${incoming.title || incoming.id}`;
   if (renderStandsDown({
@@ -41,7 +49,8 @@ export async function maybeRenderStemBeats(
     log?.('warn', `Stem Beats fallback: not enough time to render ${pairLabel}`);
     return null;
   }
-  const plan = planStemBeatsPair(outgoing.id, incoming.id);
+  const deadlineMs = Date.now() + budgetMs;
+  const plan = planStemBeatsPair(outgoing.id, incoming.id, opts.occurrence);
   if (plan.outcome !== 'ready') {
     const reason = {
       'missing-cues': 'one or both tracks have no prepared cues',
@@ -54,6 +63,16 @@ export async function maybeRenderStemBeats(
     return null;
   }
 
+  const cues = clipSeamCues({
+    blendStartSec: plan.timing.outgoingStartSample / plan.timing.sampleRate,
+    inCueSec: plan.timing.incomingResumeSample / plan.timing.sampleRate,
+  });
+  if (cues.outCueSec <= Math.max(10, (opts.outCueInSec ?? 0) + 1)
+      || cues.outCueSec > (opts.outTrimEndSec ?? Infinity) || cues.inCueSec <= 1) {
+    log?.('mix', `Stem Beats fallback: the splice conflicts with an existing cue or trim for ${pairLabel}`);
+    return null;
+  }
+
   const outGainDb = typeof outgoing.gainDb === 'number' ? outgoing.gainDb : (await loudness.resolveGainDb(outgoing) ?? 0);
   const inGainDb = await loudness.resolveGainDb(incoming) ?? 0;
   const transitions = path.join(config.stateDir, 'transitions');
@@ -61,49 +80,49 @@ export async function maybeRenderStemBeats(
   const name = `stembeats-${randomBytes(16).toString('hex')}.wav`;
   const finalPath = path.join(transitions, name);
   const stagedPath = `${finalPath}.tmp`;
-  const deadlineMs = Date.now() + budgetMs;
   if (!claimAnalyzerJob('pick-time-stems')) {
     log?.('warn', `Stem Beats fallback: analyzer slot unavailable for ${pairLabel}`);
     return null;
   }
   const started = performance.now();
-  log?.('mix', `Stem Beats: extracting and rendering ${pairLabel}`);
   try {
-    const result = await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing: outWindow, incoming: inWindow }) => {
-      const timeoutMs = Math.max(1, Math.min(120_000, deadlineMs - Date.now()));
+    log?.('mix', `Stem Beats: extracting and rendering ${pairLabel}`);
+    const result = await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing: outWindow, incoming: inWindow }, evidenceCurrent) => {
       const output = path.join(path.dirname(outWindow.directory), 'audition.wav');
+      const renderStarted = performance.now();
       const answer = await analyzer.requestStemBeatsAudition({
         timing: plan.timing,
+        mix_style: plan.style,
+        brightness: plan.brightness,
         outgoing: outWindow,
         incoming: inWindow,
         out_gain_db: outGainDb,
         in_gain_db: inGainDb,
         output,
-      }, timeoutMs);
+      }, deadlineMs);
+      const prepTiming = stemPreparationTiming({ outgoing: outWindow, incoming: inWindow }, performance.now() - renderStarted);
       const clip = answer?.data?.stem_beats_audition as { path?: unknown; clip_sec?: unknown } | undefined;
       if (answer?.status !== 'ok' || clip?.path !== output || typeof clip.clip_sec !== 'number'
-          || !Number.isFinite(clip.clip_sec) || clip.clip_sec <= 2) {
+          || clip.clip_sec !== plan.timing.clipFrames / plan.timing.sampleRate || clip.clip_sec <= 2) {
         throw new Error(answer?.reason ?? 'Stem Beats audition render failed.');
-      }
-      const cues = clipSeamCues({
-        blendStartSec: plan.timing.outgoingStartSample / plan.timing.sampleRate,
-        inCueSec: plan.timing.incomingResumeSample / plan.timing.sampleRate,
-      });
-      if (!(cues.outCueSec > 10 && cues.inCueSec > 1)) {
-        throw new Error('Stem Beats clip seams fall outside the source tracks.');
       }
       await copyFile(output, stagedPath);
       if ((await stat(stagedPath)).size < 44) throw new Error('Stem Beats audition clip is empty.');
+      if (!evidenceCurrent()) throw new Error('The Stem Beats plan changed or expired during rendering.');
       await rename(stagedPath, finalPath);
       return {
-        clipPath: finalPath, clipSec: clip.clip_sec, ...cues,
+        clipPath: finalPath, clipSec: clip.clip_sec, ...cues, prepTiming,
+        beatsPlayback: { timing: plan.timing, tempo: plan.tempo, style: plan.style, brightness: plan.brightness, gainsDb: [outGainDb, inGainDb] as [number, number] },
         preview: {
           directory: path.dirname(outWindow.directory),
           outgoingTrackId: outgoing.id!, incomingTrackId: incoming.id!,
           outgoing: outWindow, incoming: inWindow,
         },
       };
-    }, { retainOnSuccess: true });
+    }, {
+      retainOnSuccess: true,
+      stillCurrent: () => stemBeatsEnabled() && opts.pairStillAdjacent?.() !== false,
+    });
     log?.('mix', `Stem Beats render ready: ${pairLabel} (${result.clipSec.toFixed(1)}s; ${((performance.now() - started) / 1000).toFixed(1)}s prep)`);
     return result;
   } catch (error) {

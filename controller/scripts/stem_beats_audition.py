@@ -54,8 +54,150 @@ def _stretch(parts, total, anchors, scratch, deadline):
     return {name: audio[:, index * 2:index * 2 + 2].T for index, name in enumerate(STEMS)}
 
 
+def _check_workspace(output, out_spec, in_spec):
+    if not isinstance(output, str) or not Path(output).is_absolute():
+        raise ValueError("Invalid stem render output")
+    workspace = Path(out_spec.get("directory", "")).parent
+    if (Path(output).name != "audition.wav" or Path(output).parent.resolve() != workspace.resolve()
+            or workspace.is_symlink() or not (workspace / ".subwave-stembeats").is_file()
+            or Path(in_spec.get("directory", "")).parent.resolve() != workspace.resolve()):
+        raise ValueError("Stem render workspace is not owned by this request")
+
+
+def _levels(req):
+    out_gain = req.get("out_gain_db", 0)
+    in_gain = req.get("in_gain_db", 0)
+    if (not isinstance(out_gain, (int, float)) or not np.isfinite(out_gain) or not -120 <= out_gain <= 40
+            or not isinstance(in_gain, (int, float)) or not np.isfinite(in_gain) or not -120 <= in_gain <= 40):
+        raise ValueError("Invalid stem render gain")
+    return 10 ** (out_gain / 20), 10 ** (in_gain / 20)
+
+
+def _render_regular(req):
+    """Use the admitted sample-exact windows and the former Regular Blend mix."""
+    delays = {
+        "drums-late": {"drums": .5},
+        "rhythm-late": {"drums": .5, "bass": .5},
+        "vocals-late": {"vocals": .75},
+    }
+    style = req["regular_style"]
+    if not isinstance(style, str) or style not in delays:
+        raise ValueError("Unknown Regular Stem Blend style")
+    out_spec, in_spec, output = (req.get(key) for key in ("outgoing", "incoming", "output"))
+    if not isinstance(out_spec, dict) or not isinstance(in_spec, dict):
+        raise ValueError("Missing Regular Stem Blend windows")
+    _check_workspace(output, out_spec, in_spec)
+
+    def frame_count(spec):
+        start, end = spec.get("startSample"), spec.get("endSample")
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= 1200 * SR:
+            raise ValueError("Invalid Regular Stem Blend window")
+        return end - start
+
+    frames, in_frames = frame_count(out_spec), frame_count(in_spec)
+    if not 2 * SR < frames <= in_frames <= 120 * SR:
+        raise ValueError("Regular Stem Blend windows have insufficient coverage")
+    outgoing = _read(out_spec["directory"], "tail", frames)
+    incoming = _read(in_spec["directory"], "head", in_frames)
+    out_level, in_level = _levels(req)
+
+    position = np.linspace(0.0, 1.0, frames, endpoint=True, dtype=np.float32)
+    out_gain = np.cos(position * (np.pi / 2)).astype(np.float32)
+    mix = np.zeros((2, frames), dtype=np.float32)
+    for name in ("drums", "bass", "other", "vocals"):
+        ramp_start = delays[style].get(name, 0.0)
+        ramp = np.clip((position - ramp_start) / (1.0 - ramp_start), 0.0, 1.0)
+        in_gain = np.sin(ramp * (np.pi / 2)).astype(np.float32)
+        mix += (outgoing[name] * out_level) * out_gain + (incoming[name][:, :frames] * in_level) * in_gain
+    peak = float(np.max(np.abs(mix)))
+    if peak > 10 ** (-1 / 20):
+        mix *= 10 ** (-1 / 20) / peak
+    edge = max(1, int(.01 * SR))
+    ramp = np.linspace(0.0, 1.0, edge, dtype=np.float32)
+    mix[:, :edge] *= ramp
+    mix[:, -edge:] *= ramp[::-1]
+    with Path(output).open("xb") as file:
+        sf.write(file, mix.T, SR, subtype="PCM_16", format="WAV")
+    return {"ok": True, "path": output, "clip_sec": frames / SR}
+
+
+def _mix_beats(outgoing, incoming, timing, style, out_level, in_level):
+    """The live Sub/Beats stem envelopes, on the planned render clock."""
+    if style not in ("long-blend", "short-exchange", "bass-swap", "drums-first"):
+        raise ValueError("Unknown Stem Beats mix style")
+    frames = timing["clipFrames"]
+    entry = timing["incomingEntryFrame"]
+    out_end = timing["outgoingEndFrame"]
+    arrival = timing["handoverFrame"] / SR
+    period = timing.get("tempoPeriodSeconds")
+    if not isinstance(period, (int, float)) or not np.isfinite(period) or period <= 0:
+        raise ValueError("Invalid Stem Beats beat period")
+    time_sec = np.arange(frames) / SR
+    cross_start = max(entry / SR, arrival - (32 if style == "drums-first" else 4) * period)
+    rhythm = np.clip((time_sec - cross_start) / (arrival - cross_start), 0, 1)
+    exchange_beats = 1 if style == "bass-swap" else 4
+    exchange = np.clip((time_sec - arrival) / (exchange_beats * period) + .5, 0, 1)
+    mix = np.zeros((2, frames), dtype=np.float32)
+    for name in ("drums", "bass", "other", "vocals"):
+        out_env = np.ones(out_end)
+        if name in ("other", "vocals"):
+            out_env *= np.clip((out_end - np.arange(out_end)) / (.03 * SR), 0, 1)
+        in_env = rhythm[entry:] if name in ("drums", "bass") else np.ones(frames - entry)
+        if ((style in ("short-exchange", "drums-first") and name in ("bass", "other"))
+                or (style == "bass-swap" and name == "bass")):
+            out_env *= 1 - exchange[:out_end]
+            in_env = exchange[entry:]
+        mix[:, :out_end] += (outgoing[name][:, :out_end] * out_level) * out_env
+        mix[:, entry:] += (incoming[name] * in_level) * in_env
+    if not np.isfinite(mix).all() or float(np.max(np.abs(mix))) < 1e-8:
+        raise ValueError("Stem Beats render contains no usable audio")
+    return mix
+
+
+def _apply_brightness(outgoing, out_end, period):
+    from scipy.signal import butter, sosfiltfilt
+
+    if not isinstance(period, (int, float)) or not np.isfinite(period) or period <= 0:
+        raise ValueError("Invalid Stem Beats beat period")
+    frames = min(out_end, round(16 * period * SR))
+    if frames <= 16:
+        return
+    ramp = np.linspace(0, 1, frames, dtype=np.float32)
+    amount = (10 ** (-3 / 20) - 1) * ramp * ramp * (3 - 2 * ramp)
+    highpass = butter(2, 7000, btype="highpass", fs=SR, output="sos")
+    for name in ("drums", "other"):
+        part = outgoing[name]
+        high = sosfiltfilt(highpass, part, axis=1)
+        part[:, out_end - frames:out_end] += high[:, out_end - frames:out_end] * amount
+
+
+def _read_edge(spec, count):
+    original, sr = sf.read(Path(spec["directory"]) / "original-edge.flac", dtype="float32", always_2d=True)
+    if sr != SR or original.shape != (count, 2) or not np.isfinite(original).all():
+        raise ValueError("Stem Beats original-audio seam guard is invalid")
+    return original.T
+
+
+def _apply_seam_guards(audio, out_spec, in_spec, timing, out_level, in_level):
+    guard = round(.3 * SR)
+    join = round(.25 * SR)
+    native_start = timing["releaseEndFrame"]
+    native_frames = timing["clipFrames"] - native_start
+    if timing["incomingEntryFrame"] < guard + join or native_frames < guard + join:
+        raise ValueError("Insufficient original audio for the Stem Beats clip seams")
+    start = _read_edge(out_spec, guard + join) * out_level
+    end = _read_edge(in_spec, native_frames) * in_level
+    ramp = (.5 - .5 * np.cos(np.linspace(0, np.pi, join))).astype(np.float32)
+    audio[:, :guard] = start[:, :guard]
+    audio[:, guard:guard + join] = start[:, guard:] * (1 - ramp) + audio[:, guard:guard + join] * ramp
+    audio[:, native_start:native_start + join] = audio[:, native_start:native_start + join] * (1 - ramp) + end[:, :join] * ramp
+    audio[:, native_start + join:] = end[:, join:]
+
+
 def render(req):
     """Write a bounded WAV audition; callers own and remove its workspace."""
+    if "regular_style" in req:
+        return _render_regular(req)
     timing, out_spec, in_spec = (req.get(key) for key in ("timing", "outgoing", "incoming"))
     output = req.get("output")
     if not isinstance(timing, dict) or not isinstance(out_spec, dict) or not isinstance(in_spec, dict):
@@ -68,27 +210,18 @@ def render(req):
     out_end = timing.get("outgoingEndFrame")
     resume = timing.get("incomingResumeSample")
     if (type(entry) is not int or type(handover) is not int or type(out_end) is not int
-            or type(resume) is not int or not 0 <= entry < handover < out_end <= frames
+            or type(resume) is not int or not 0 <= entry < handover <= out_end <= frames
             or not 0 < resume <= 120 * SR or frames > 120 * SR
             or not isinstance(output, str) or not Path(output).is_absolute()):
         raise ValueError("Stem Beats audition plan is outside supported bounds")
-    workspace = Path(out_spec.get("directory", "")).parent
-    if (Path(output).name != "audition.wav" or Path(output).parent.resolve() != workspace.resolve()
-            or workspace.is_symlink() or not (workspace / ".subwave-stembeats").is_file()
-            or Path(in_spec.get("directory", "")).parent.resolve() != workspace.resolve()):
-        raise ValueError("Stem Beats audition workspace is not owned by this request")
+    _check_workspace(output, out_spec, in_spec)
     out_ramp = timing.get("outgoingRamp")
     out_source = out_spec.get("endSample") - out_spec.get("startSample")
     if type(out_source) is not int or out_source <= 0:
         raise ValueError("Invalid outgoing Stem Beats window")
     outgoing = _read(out_spec["directory"], "tail", out_source)
     incoming = _read(in_spec["directory"], "head", resume)
-    out_gain = req.get("out_gain_db", 0)
-    in_gain = req.get("in_gain_db", 0)
-    if (not isinstance(out_gain, (int, float)) or not np.isfinite(out_gain) or not -120 <= out_gain <= 40
-            or not isinstance(in_gain, (int, float)) or not np.isfinite(in_gain) or not -120 <= in_gain <= 40):
-        raise ValueError("Invalid Stem Beats audition gain")
-    out_level, in_level = 10 ** (out_gain / 20), 10 ** (in_gain / 20)
+    out_level, in_level = _levels(req)
     deadline = time.monotonic() + 90
     with tempfile.TemporaryDirectory(prefix="stembeats-render-") as temp:
         scratch = Path(temp)
@@ -129,24 +262,12 @@ def render(req):
                 anchors.append((round(source), target))
             anchors[-1] = (resume - 1, incoming_frames - 1)
             warped_in = _stretch(incoming, incoming_frames, anchors, scratch, deadline)
-        mix = np.zeros((2, frames), dtype=np.float32)
-        if any(outgoing[name].shape[1] < out_end for name in STEMS):
-            raise ValueError("Outgoing Stem Beats window is shorter than the planned passage")
-        overlap_start = entry
-        out_env = np.ones(frames, dtype=np.float32)
-        in_env = np.zeros(frames, dtype=np.float32)
-        span = out_end - overlap_start
-        if span <= 0:
-            raise ValueError("Stem Beats audition has no overlap")
-        phase = np.clip((np.arange(span, dtype=np.float32) / span), 0, 1)
-        out_env[overlap_start:out_end] = np.cos(phase * np.pi / 2)
-        in_env[entry:frames] = np.sin(np.clip((np.arange(frames - entry, dtype=np.float32) + entry - overlap_start) / span, 0, 1) * np.pi / 2)
-        for name in STEMS:
-            mix[:, :out_end] += outgoing[name][:, :out_end] * (out_level * out_env[:out_end])
-            mix[:, entry:] += warped_in[name] * (in_level * in_env[entry:])
-        peak = float(np.max(np.abs(mix)))
-        if not np.isfinite(mix).all() or peak < 1e-8:
-            raise ValueError("Stem Beats audition contains no usable audio")
-        mix *= min(1, .98 / peak)
-        sf.write(output, mix.T, SR, subtype="PCM_16")
+        if any(outgoing[name].shape[1] != out_end for name in STEMS):
+            raise ValueError("Outgoing Stem Beats window differs from the planned render clock")
+        if req.get("brightness") is True:
+            _apply_brightness(outgoing, out_end, timing.get("tempoPeriodSeconds"))
+        mix = _mix_beats(outgoing, warped_in, timing, req.get("mix_style"), out_level, in_level)
+        _apply_seam_guards(mix, out_spec, in_spec, timing, out_level, in_level)
+        with Path(output).open("xb") as file:
+            sf.write(file, mix.T, SR, subtype="FLOAT", format="WAV")
     return {"ok": True, "path": output, "clip_sec": frames / SR}

@@ -244,7 +244,7 @@ test('the Stems save and the Broadcast save post disjoint fields, so neither com
   const form = settingsForm({});
   const stems = stemsSavePayload(form).patch;
   const danger = dangerSavePayload(form).patch;
-  assert.deepEqual(Object.keys(stems.transitions).sort(), ['pairDrain', 'pickTimeStems', 'stemBlends']);
+  assert.deepEqual(Object.keys(stems.transitions).sort(), ['newStyleStemBeats', 'newStyleStemBlends', 'pickTimeStems', 'stemBlends', 'stemsEnabled', 'stemsStyle']);
   assert.deepEqual(Object.keys(stems.audio).sort(), ['stemCache', 'stemCacheGb']);
   assert.deepEqual(Object.keys(danger.transitions).sort(), ['effects', 'equalPowerCrossfade', 'fadeAudibleEnd', 'fadeAudibleEndDb', 'tailFromCurve']);
   assert.equal('audio' in danger, false);
@@ -257,12 +257,13 @@ test('the Stems save bar owns its fields through one list, alias paths included'
   // The cache fields report under audio.*, the form keeps them under transitions.
   const errors = {
     'audio.stemCacheGb': 'must be a number',
-    'transitions.pairDrain': 'bad',
+    'transitions.pairDrain': 'retired control',
+    'transitions.newStyleStemBlends': 'bad blend value',
     'transitions.equalPowerCrossfade': 'not this page',
     'audio.vocalActivity': 'not this page',
   };
   assert.deepEqual(ownedFieldErrors(errors, STEM_FORM_KEYS).map(([path]) => path).sort(),
-    ['audio.stemCacheGb', 'transitions.pairDrain']);
+    ['audio.stemCacheGb', 'transitions.newStyleStemBlends']);
 });
 
 test('pick-time stems (#2197) hydrates off unless saved true, and saves from the Stems page', async () => {

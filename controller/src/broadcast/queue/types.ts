@@ -5,11 +5,13 @@
 
 import type { TrackOutro, TrackKeyRange } from '../../music/library-db.js';
 import type { HostSpeechStamp } from '../session.js';
+import type { RegularStemPlayback } from '../stem-blend.js';
 import type { ClipSeamCues } from '../stem-seam.js';
 import type { TransitionEffect } from '../../settings/vocab.js';
 import type { MixDropReason } from '../../schemas/transitions.js';
 import type { FlowPlayback } from '../../music/sub-flow-playback.js';
-import type { StemBeatsPreview } from '../../music/stem-beats-extraction.js';
+import type { StemBeatsPlayback } from '../stem-beats.js';
+import type { StemBeatsPreview, StemPreparationTiming } from '../../music/stem-beats-extraction.js';
 
 // A persona as it flows through the queue's voice path — only `id`/`name`/
 // `djMode` are read here; the rest rides through to tts.speak()/voiceGainDb().
@@ -264,9 +266,12 @@ export interface QueueItem {
     // Retain which Stem Blend setting path produced the seam for Desk reporting.
     // Older persisted blends have no mode and are Legacy by definition.
     mode?: 'legacy' | 'new-style';
+    regular?: RegularStemPlayback;
+    beatsPlayback?: StemBeatsPlayback;
     incomingTrackId?: string;
     // Source-bound extracted windows retained briefly for the Mixing Desk.
     preview?: StemBeatsPreview;
+    prepTiming?: StemPreparationTiming;
     // Persist the provisional exit so restart recovery can undo it exactly.
     originalExit?: Pick<Track, 'washout' | 'washoutAuto' | 'washoutDelay' | 'loop' | 'loopBar' | 'crossSec'>;
   } | null;

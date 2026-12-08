@@ -52,7 +52,6 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
       stemsStyle: v.transitions?.stemsStyle === 'new-style' ? 'new-style' : 'legacy',
       newStyleStemBlends: v.transitions?.newStyleStemBlends === true,
       newStyleStemBeats: v.transitions?.newStyleStemBeats === true,
-      pairDrain: v.transitions?.pairDrain ?? true,
       stemBlends: v.transitions?.stemBlends ?? false,
       pickTimeStems: v.transitions?.pickTimeStems === true,
       equalPowerCrossfade: v.transitions?.equalPowerCrossfade === true,

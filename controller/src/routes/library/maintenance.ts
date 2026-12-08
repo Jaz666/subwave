@@ -55,7 +55,9 @@ interface LibrarySong {
 
 export const router = express.Router();
 
-router.get('/library/beat-grids', requireAdmin, (_req, res) => res.json(beatGridStatus()));
+router.get('/library/beat-grids', requireAdmin, (_req, res) => res.json({
+  ...beatGridStatus(), latestStemPreparation: queue.latestStemPreparation(),
+}));
 
 router.get('/library/stem-beats/candidates', requireAdmin, (_req, res) => {
   try {
@@ -196,12 +198,15 @@ router.post('/library/track/:id/stem-beats-pair/:incomingId/audition', requireAd
   const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
   if (plan.outcome !== 'ready') return res.status(409).json(plan);
   try {
-    await withStemBeatsWindows(plan, Date.now() + 240_000, async ({ outgoing, incoming }) => {
+    const deadlineMs = Date.now() + 240_000;
+    await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing, incoming }) => {
       const destination = path.join(path.dirname(outgoing.directory), 'audition.wav');
       const answer = await requestStemBeatsAudition({
         timing: plan.timing,
+        mix_style: plan.style,
+        brightness: plan.brightness,
         outgoing, incoming, output: destination,
-      });
+      }, deadlineMs);
       const clip = answer?.data?.stem_beats_audition as { path?: unknown; clip_sec?: unknown } | undefined;
       if (answer?.status !== 'ok' || clip?.path !== destination || typeof clip.clip_sec !== 'number') {
         throw new Error(answer?.reason ?? 'Stem Beats audition render failed.');

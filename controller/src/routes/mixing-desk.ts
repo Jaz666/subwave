@@ -14,6 +14,13 @@ import { fetchWithTimeout } from '../util/fetch-timeout.js';
 import * as settings from '../settings.js';
 import * as stemCache from '../music/stem-cache.js';
 import { pendingStemCueInSec } from '../broadcast/queue/pure.js';
+import { cachedWholeBeatGrid } from '../music/whole-beat-grid.js';
+import { planStemBeatsPair } from '../music/stem-beats-pair.js';
+import { regularStemBlendsEnabled, regularStemWorkingMode, stemBeatsEnabled } from '../broadcast/regular-stem-mode.js';
+import * as libraryDb from '../music/library-db.js';
+import * as library from '../music/library.js';
+import * as mix from '../music/mix.js';
+import { planRegularStemBlend } from '../broadcast/regular-stem-plan.js';
 
 const RATE = 8_000;
 const BIN_SAMPLES = 800;
@@ -52,15 +59,67 @@ function transitionTimingFor(id: string) {
       incomingId,
       clipSec,
       leadSec,
+      beatsPlayback: blend.beatsPlayback,
+      regular: blend.regular,
+      preview: blend.preview,
       outgoingCueSec: blend.outCueSec,
       incomingCueSec,
       outgoingPlayableSec: queue.playableSecOf(outgoing),
       incomingNativeDurationSec: incomingPlayableSec == null ? 0
         : Math.max(0, incomingPlayableSec - pendingStemCueInSec(incoming)),
       startedAt: phase === 'active' ? incoming.startedAt ?? null : null,
+      incomingAiredAt: phase === 'active' ? incoming.startedAt ?? undefined : undefined,
     };
   }
   return null;
+}
+
+function medianGridBpm(beatsMs: readonly number[], endMs: number, edge: 'head' | 'tail'): number | null {
+  const beats = beatsMs.filter(at => at >= 0 && at <= endMs);
+  const window = edge === 'head' ? beats.slice(0, 33) : beats.slice(-33);
+  const intervals = window.slice(1).map((at, i) => at - window[i])
+    .filter(ms => ms >= 200 && ms <= 3000).sort((a, b) => a - b);
+  if (intervals.length < 4) return null;
+  const middle = Math.floor(intervals.length / 2);
+  return 60_000 / (intervals.length % 2 ? intervals[middle] : (intervals[middle - 1] + intervals[middle]) / 2);
+}
+
+function stemReadiness(currentId: string, nextId: string | undefined, transition: ReturnType<typeof transitionTimingFor>) {
+  const currentGrid = cachedWholeBeatGrid(currentId);
+  const currentTrack = libraryDb.getTrack(currentId);
+  const outro = currentTrack ? library.get(currentId)?.outro ?? currentTrack.outro : null;
+  const newStyle = regularStemWorkingMode();
+  const currentHeadGrid = newStyle ? (currentGrid?.downbeatsMs.length ?? 0) >= 9 : !!currentTrack?.bars?.length;
+  const currentTailGrid = newStyle
+    ? !!currentGrid && !!outro && medianGridBpm(currentGrid.beatsMs, outro.startMs, 'tail') != null
+    : !!outro?.bars?.length;
+  if (!nextId || !currentTrack) return {
+    currentHeadGrid, currentTailGrid, regular: 'unknown' as const, stemBeats: 'unknown' as const,
+  };
+
+  const incomingGrid = cachedWholeBeatGrid(nextId);
+  const incomingTrack = libraryDb.getTrack(nextId);
+  const matched = transition?.outgoingId === currentId && transition.incomingId === nextId;
+  let regularSuitable = false;
+  if (regularStemBlendsEnabled() && incomingTrack
+      && settings.getEffectivePersona()?.djMode) {
+    regularSuitable = newStyle
+      ? !!(currentGrid && incomingGrid && planRegularStemBlend({ ...currentTrack, outro }, incomingTrack, currentGrid, incomingGrid))
+      : !!(outro?.bars?.length && incomingTrack.bars?.length
+        && mix.bpmCompat(outro.bpm ?? currentTrack.bpm, incomingTrack.bpm) >= 0.7);
+  }
+  let beatsSuitable = false;
+  if (stemBeatsEnabled()
+      && !!settings.getEffectivePersona()?.djMode) {
+    beatsSuitable = planStemBeatsPair(currentId, nextId).outcome === 'ready';
+  }
+  return {
+    currentHeadGrid, currentTailGrid,
+    regular: matched && transition?.kind === 'stem-blend' ? 'verified' as const
+      : regularSuitable ? 'suitable' as const : 'unavailable' as const,
+    stemBeats: matched && transition?.kind === 'stem-beats' ? 'verified' as const
+      : beatsSuitable ? 'suitable' as const : 'unavailable' as const,
+  };
 }
 
 function visibleTrack(id: string): boolean {
@@ -159,16 +218,19 @@ function loadPeaks(id: string, signal: AbortSignal): Promise<Peaks> {
 type PreviewRole = 'outgoing' | 'incoming';
 type PreviewStem = 'drums' | 'bass' | 'other' | 'vocals';
 
-async function stemBeatsPreviewFile(outgoingId: string, incomingId: string, role: PreviewRole, stem: PreviewStem) {
+async function extractedStemPreviewFile(
+  outgoingId: string, incomingId: string, role: PreviewRole, stem: PreviewStem, kind: 'stem-beats' | 'stem-blend',
+) {
   const pair = [
     { outgoing: queue.current, incoming: queue.upcoming[0] },
     { outgoing: queue.history[0], incoming: queue.current },
   ].find(({ outgoing, incoming }) => {
-    const preview = outgoing?.stemBlend?.kind === 'stem-beats' ? outgoing.stemBlend.preview : null;
+    const blend = outgoing?.stemBlend;
+    const preview = blend?.kind === kind ? blend.preview : null;
     return outgoing?.track?.id === outgoingId && incoming?.track?.id === incomingId && incoming.stemSeam === true
       && preview?.outgoingTrackId === outgoingId && preview.incomingTrackId === incomingId;
   });
-  const preview = pair?.outgoing?.stemBlend?.kind === 'stem-beats' ? pair.outgoing.stemBlend.preview : undefined;
+  const preview = pair?.outgoing?.stemBlend?.preview;
   if (!preview) return null;
   const evidence = role === 'outgoing' ? preview.outgoing : preview.incoming;
   const root = path.resolve(stemCache.stemsRoot(), 'stembeats', 'pick-time');
@@ -201,6 +263,9 @@ async function stemBlendPreviewFile(outgoingId: string, incomingId: string, role
     && incoming?.stemSeam === true && outgoing.stemBlend?.kind !== 'stem-beats'
     && (outgoing.stemBlend?.incomingTrackId ?? outgoing.stemBlend?.preview?.incomingTrackId) === incomingId);
   if (!pair?.outgoing?.stemBlend || !pair.incoming?.stemSeam) return null;
+  if (pair.outgoing.stemBlend.mode === 'new-style') {
+    return extractedStemPreviewFile(outgoingId, incomingId, role, stem, 'stem-blend');
+  }
   const id = role === 'outgoing' ? outgoingId : incomingId;
   const window = role === 'outgoing' ? 'tail' : 'head';
   if (!await stemCache.hasWindow(id, window)) return null;
@@ -281,6 +346,30 @@ router.get('/now-playing/visual-events', requireAdmin, (req, res) => {
   const bedMarker = readMarker(config.liquidsoap.bedPlayingFile);
   const bedStartedAt = Number(bedMarker?.startedAt) * 1000;
   const bedDuration = Number(bedMarker?.durationSec) * 1000;
+  const pairTiming = transitionTimingFor(id);
+  const { beatsPlayback, preview, regular, ...transitionInfo } = pairTiming ?? {};
+  const transition = pairTiming ? transitionInfo : null;
+  const timing = beatsPlayback?.timing;
+  const stemTransition = pairTiming ? {
+    ...transitionInfo,
+    durationSec: pairTiming.clipSec,
+    // This transport stamps the incoming identity at the start of the WAV.
+    // Its first audible entrance is later when Stem Beats has an outgoing lead.
+    markerOffsetSec: 0,
+    incomingAtSec: timing ? timing.incomingEntryFrame / timing.sampleRate
+      : regular ? 0 : Math.max(0, pairTiming.clipSec - pairTiming.leadSec),
+    outgoingUntilSec: timing ? timing.outgoingEndFrame / timing.sampleRate : pairTiming.clipSec,
+    ...(beatsPlayback ? { timing, mixStyle: beatsPlayback.style, brightness: beatsPlayback.brightness, gainsDb: beatsPlayback.gainsDb } : {}),
+    ...(regular ? { regular, gainsDb: regular.gainsDb } : {}),
+    ...(preview ? { sources: {
+      outgoing: { startSec: preview.outgoing.startSample / preview.outgoing.sampleRate,
+        endSec: preview.outgoing.endSample / preview.outgoing.sampleRate, storageGain: 1 },
+      incoming: { startSec: preview.incoming.startSample / preview.incoming.sampleRate,
+        endSec: preview.incoming.endSample / preview.incoming.sampleRate, storageGain: 1 },
+    } } : {}),
+  } : null;
+  const nextId = pairTiming?.outgoingId === id ? pairTiming.incomingId : queue.upcoming[0]?.track?.id;
+  const stemStatus = stemReadiness(id, nextId ?? undefined, pairTiming);
   res.set('Cache-Control', 'no-store').json({
     jingle: Number.isFinite(jingleStartedAt) && jingleStartedAt > 0 && jingleDuration > 0
       ? { airedAt: new Date(jingleStartedAt + jingleDelay).toISOString(), durationMs: jingleDuration }
@@ -288,7 +377,10 @@ router.get('/now-playing/visual-events', requireAdmin, (req, res) => {
     bed: Number.isFinite(bedStartedAt) && bedStartedAt > 0
       ? { airedAt: new Date(bedStartedAt).toISOString(), ...(bedDuration > 0 ? { durationMs: bedDuration } : {}) }
       : null,
-    transition: transitionTimingFor(id),
+    transition,
+    stemTransition,
+    stemStatus,
+    ...queue.deskSpeechStatus(),
   });
 });
 
@@ -301,7 +393,7 @@ router.get('/now-playing/stem-beats-preview', requireAdmin, async (req, res) => 
       || !['drums', 'bass', 'other', 'vocals'].includes(stem)) {
     return res.status(400).json({ error: 'Choose a track pair, stem, and transition side.' });
   }
-  const file = await stemBeatsPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
+  const file = await extractedStemPreviewFile(outgoingId, incomingId, role, stem as PreviewStem, 'stem-beats');
   if (!file) return res.status(404).json({ error: 'This Stem Beats preview is no longer available.' });
   res.set({ 'Cache-Control': 'no-store', 'Content-Type': 'audio/flac' });
   await pipeline(createReadStream(file), res).catch(() => { if (!res.destroyed) res.destroy(); });
@@ -316,7 +408,7 @@ router.get('/now-playing/stem-beats-preview-peaks', requireAdmin, async (req, re
       || !['drums', 'bass', 'other', 'vocals'].includes(stem)) {
     return res.status(400).json({ error: 'Choose a track pair, stem, and transition side.' });
   }
-  const file = await stemBeatsPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
+  const file = await extractedStemPreviewFile(outgoingId, incomingId, role, stem as PreviewStem, 'stem-beats');
   if (!file) return res.status(404).json({ error: 'This Stem Beats preview is no longer available.' });
   const controller = new AbortController();
   res.on('close', () => { if (!res.writableEnded) controller.abort(); });
