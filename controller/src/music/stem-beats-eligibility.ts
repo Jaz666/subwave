@@ -13,6 +13,7 @@ const DANCE_GENRES = new Set([
   'hardstyle', 'hard dance', 'hardcore techno', 'happy hardcore', 'gabber',
   'uk hardcore', 'hardcore dance', 'rave', 'acid house', 'acid techno', 'acid trance',
   'nu disco', 'nudisco',
+  'amapiano', 'gqom', 'afrobeats', 'uk funky',
   'dancehall', 'moombahton', 'baile funk', 'jersey club', 'footwork', 'juke',
 ].map(normGenre));
 

@@ -442,6 +442,7 @@ committed, pushed, or deployed.
 
 ## Deferred follow-up
 
+- Explore allowing users to add genres to the Stem Beats admission list.
 - Revisit how many pick-time analyzer jobs may run concurrently. Keep the
   current single-job slot and pick-time grid priority until station evidence
   supports changing the limit; evaluate analyzer capacity and transition
