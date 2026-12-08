@@ -1430,11 +1430,14 @@ SITE_URL=
 # identity every per-IP limit keys on: the request cooldown and hourly caps,
 # the admin brute-force lockout, the station-password throttle, and like dedup.
 #
-# Leave it unset unless Cloudflare (proxied DNS or a tunnel) is the ONLY way
-# traffic reaches this stack. Unset, the controller uses X-Forwarded-For, which
-# the bundled Caddy only passes through for peers in its trusted_proxies list
-# and otherwise replaces with the real peer — sound on its own. CF-Connecting-IP
-# gets no such filtering, so trusting it when anyone can reach the origin
+# Not needed for \`subwave tunnel\`: Caddy's tunnel listener already hands the
+# controller each listener's address. Unset, the controller uses
+# X-Forwarded-For, which the bundled Caddy only passes through for peers in its
+# trusted_proxies list and otherwise replaces with the real peer — sound on its
+# own. The bundled Caddy also drops CF-Connecting-IP from any other peer, so
+# with it in front this is safe for proxied DNS. Behind any other proxy, leave
+# it unset unless Cloudflare is the ONLY way traffic reaches this stack or the
+# proxy drops the header too: trusting it when anyone can reach the origin
 # directly lets a single spoofed header defeat every limit listed above.
 # TRUST_CF_CONNECTING_IP=1
 
@@ -1641,6 +1644,12 @@ SITE_URL=
 #                        # server; the first library pass reads every file once.
 #                        # Unset = off. On demand instead:
 #                        #   npm run analyze -- --facets loudness,edges
+# ANALYZE_TAIL_RETAKE_PER_RUN=100  # the most tails one analysis run
+#                        # re-measures once their edges can place the window
+#                        # (1-100000). Each is a tail-window request (plus a
+#                        # Demucs pass with vocal detection on); the rest go
+#                        # next run, so the first run after an upgrade does
+#                        # not queue the whole backlog at once.
 # ANALYZE_WHOLE_FILE_CONCURRENCY=4  # whole-file facet jobs in flight (1-32).
 #                        # The analyzer runs them in their own lane (one ffmpeg
 #                        # process each, no model), outside ANALYZE_CONCURRENCY's
