@@ -471,9 +471,15 @@ committed, pushed, or deployed.
   count and byte total, then require an explicit irreversible-action warning
   and multiple confirmations. Refuse removal while cache writes or stem
   analysis are active, verify the configured cache root is online, and restrict
-  deletion to recognized Legacy per-track cache entries inside that root.
-  Preserve Beat This grids/cues, New Style pick-time previews or cache entries,
-  rendered transitions and feature-owned directories such as `stembeats` and
+  deletion to recognized Legacy per-track cache entries inside that root. The
+  Stems mount can be changed through `.env`: record the resolved root and mount
+  identity for the dry run, then re-resolve and verify it before confirmation
+  and deletion. Abort and require a fresh dry run if the configured path or
+  mounted filesystem changed. Apply the same root-identity check before
+  publishing retained pick-time entries, so a mount change cannot redirect
+  cache writes or cleanup to an unintended directory. Preserve Beat This
+  grids/cues, New Style pick-time previews or cache entries, rendered
+  transitions and feature-owned directories such as `stembeats` and
   `stemblends`.
 
 ### Remaining work carried over from the 25 November tempo/EQ plan
