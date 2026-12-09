@@ -2098,13 +2098,15 @@ class Queue {
     const startedMs = effectiveStartedAtMs(cur, nowMs);
     let durSec = Number(cur.track?.duration) || 0;
     if (!durSec && cur.track?.id) durSec = Number(library.get(cur.track.id)?.durationSec) || 0;
-    return remainingSec(
+    const remaining = remainingSec(
       nowMs,
       startedMs,
       durSec > 0 ? durSec : null,
       cur.cueOutSec ?? null,
       cur.cueInSec ?? null,
     );
+    if (remaining == null || !cur.stemSeam) return remaining;
+    return remaining + stemClipExtraSec(this.history[0], cur, Number(settings.get()?.crossfadeDuration) || 0);
   }
 
   // Record that the stream idle monitor froze the on-air track (#2403). If a
