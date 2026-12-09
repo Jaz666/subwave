@@ -447,14 +447,14 @@ committed, pushed, or deployed.
   current single-job slot and pick-time grid priority until station evidence
   supports changing the limit; evaluate analyzer capacity and transition
   deadlines before proposing a different policy.
-- Add an operator option to retain successful New Style pick-time stem
-  extractions as reusable cache entries instead of keeping them only in the
-  short-lived preview workspace. Before implementation, decide whether the
-  existing per-track head/tail cache can represent the exact source windows
-  used by whole-grid blends, or whether reusable entries need keys that include
-  source identity, grid revision, window bounds, role and extraction model.
-  Preserve source verification and keep partial, stale or failed extractions
-  out of the reusable cache.
+- Add an operator option to retain successful pick-time stem extractions for
+  both Stem Beats and New Style Stem Blends as reusable cache entries instead
+  of keeping them only in the short-lived preview workspace. A track may need
+  separate cached windows for each feature; do not treat its Legacy per-track
+  head/tail stems or a different pick-time window as interchangeable. Reuse an
+  entry only when source identity, grid revision, window bounds, role and
+  extraction model match. Preserve source verification and keep partial, stale
+  or failed extractions out of the reusable cache.
 - Define what the retention option does when the configured stem-cache budget
   is full. Integrate writes, accounting, queued-track protection and eviction
   with the existing stem-cache journal, budget and cleanup/sweep paths; protect
