@@ -60,8 +60,12 @@ export function planStemBeatsPair(
   const inKey = openingKeyFrom(inTrack.keyRanges, inTrack.musicalKey);
   // A saved queue occurrence keeps the same recipe across render retries.
   const slot = createHash('sha256').update(occurrence).digest()[0] & 7;
-  const incompatibleBass = slot >= 6 && parseCamelot(outKey) && parseCamelot(inKey) && keyCompat(outKey, inKey) === 0;
-  const style = slot >= 6 && !incompatibleBass ? 'bass-swap' as const : 'short-exchange' as const;
+  const recipes = ['short-exchange', 'long-blend', 'drums-first', 'bass-swap',
+    'long-blend', 'drums-first', 'short-exchange', 'bass-swap'] as const;
+  const requestedStyle = recipes[slot]!;
+  const incompatibleBass = requestedStyle === 'bass-swap'
+    && parseCamelot(outKey) && parseCamelot(inKey) && keyCompat(outKey, inKey) === 0;
+  const style = incompatibleBass ? 'short-exchange' as const : requestedStyle;
   const brightness = !incompatibleBass && (slot < 4 || slot === 7);
   return {
     outcome: 'ready' as const, style, brightness,
