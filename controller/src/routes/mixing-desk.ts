@@ -35,8 +35,9 @@ const pending = new Map<string, Promise<Peaks>>();
 
 function transitionTimingFor(id: string) {
   const pairs = [
-    { outgoing: queue.current, incoming: queue.upcoming[0], phase: 'upcoming' as const },
+    // Keep showing the transition that is currently airing until its clip ends.
     { outgoing: queue.history[0], incoming: queue.current, phase: 'active' as const },
+    { outgoing: queue.current, incoming: queue.upcoming[0], phase: 'upcoming' as const },
   ];
   for (const { outgoing, incoming, phase } of pairs) {
     const blend = outgoing?.stemBlend;
