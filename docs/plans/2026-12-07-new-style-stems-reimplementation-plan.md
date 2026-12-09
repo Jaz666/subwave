@@ -460,18 +460,21 @@ committed, pushed, or deployed.
   extracted windows for the current transition and preview, then discard them
   if they cannot be retained. Present explicit, user-triggered cleanup choices
   with estimated space to free, such as removing stems for rarely played
-  tracks, stale source/grid windows, or Legacy per-track stems. Route removals
-  through the existing stem-cache journal, accounting and cleanup paths, and
-  protect active render inputs and previews. Do not require a library-wide
-  re-separation to enable this option.
-- Add a separate operator action to remove Legacy per-track Stem files.
-  First show a dry-run count and byte total, then require an explicit
-  irreversible-action warning and multiple confirmations. Refuse removal
-  while cache writes or stem analysis are active, verify the configured cache
-  root is online, and restrict deletion to recognized Legacy per-track cache
-  entries inside that root. Preserve Beat This grids/cues, New Style pick-time
-  previews or cache entries, rendered transitions and feature-owned
-  directories such as `stembeats` and `stemblends`.
+  tracks or stale source/grid windows. Keep the existing orphan-stem cleanup
+  running according to its user setting; this no-write-on-full rule does not
+  disable that cleanup. Add a style-data cleanup action that targets Legacy
+  per-track stems when Legacy is active, or New Style pick-time entries when
+  New Style is active. Route removals through the existing stem-cache journal,
+  accounting and cleanup paths, and protect active render inputs and previews.
+  Do not require a library-wide re-separation to enable this option.
+- For the Legacy branch of the style-data cleanup action, first show a dry-run
+  count and byte total, then require an explicit irreversible-action warning
+  and multiple confirmations. Refuse removal while cache writes or stem
+  analysis are active, verify the configured cache root is online, and restrict
+  deletion to recognized Legacy per-track cache entries inside that root.
+  Preserve Beat This grids/cues, New Style pick-time previews or cache entries,
+  rendered transitions and feature-owned directories such as `stembeats` and
+  `stemblends`.
 
 ### Remaining work carried over from the 25 November tempo/EQ plan
 
