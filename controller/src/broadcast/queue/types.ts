@@ -5,7 +5,7 @@
 
 import type { TrackOutro, TrackKeyRange } from '../../music/library-db.js';
 import type { HostSpeechStamp } from '../session.js';
-import type { RegularStemPlayback } from '../stem-blend.js';
+import type { LegacyStemPlayback, RegularStemPlayback } from '../stem-blend.js';
 import type { ClipSeamCues } from '../stem-seam.js';
 import type { TransitionEffect } from '../../settings/vocab.js';
 import type { MixDropReason } from '../../schemas/transitions.js';
@@ -267,6 +267,7 @@ export interface QueueItem {
     // Older persisted blends have no mode and are Legacy by definition.
     mode?: 'legacy' | 'new-style';
     regular?: RegularStemPlayback;
+    legacyTiming?: LegacyStemPlayback;
     beatsPlayback?: StemBeatsPlayback;
     incomingTrackId?: string;
     // Source-bound extracted windows retained briefly for the Mixing Desk.

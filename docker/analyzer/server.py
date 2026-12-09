@@ -975,6 +975,11 @@ async def render_transition(req: RenderTransitionRequest):
         "blend_start_sec": msg.get("blend_start_sec"),
         "in_cue_sec": msg.get("in_cue_sec"),
         "clip_sec": msg.get("clip_sec"),
+        "outgoing_drums_fade_start_sec": msg.get("outgoing_drums_fade_start_sec"),
+        "incoming_drums_at_sec": msg.get("incoming_drums_at_sec"),
+        "outgoing_drum_loop_start_sec": msg.get("outgoing_drum_loop_start_sec"),
+        "outgoing_drum_loop_end_sec": msg.get("outgoing_drum_loop_end_sec"),
+        "gains_db": msg.get("gains_db"),
     }
 
 

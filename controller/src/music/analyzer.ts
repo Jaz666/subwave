@@ -346,6 +346,11 @@ interface WorkerMessage {
   blend_start_sec?: number;
   in_cue_sec?: number;
   clip_sec?: number;
+  outgoing_drums_fade_start_sec?: number;
+  incoming_drums_at_sec?: number;
+  outgoing_drum_loop_start_sec?: number;
+  outgoing_drum_loop_end_sec?: number;
+  gains_db?: unknown;
 }
 
 type Pending = { resolve: (m: WorkerMessage) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
@@ -1047,6 +1052,13 @@ export interface RenderTransitionResult {
   // (the stamped liq_cue_out / liq_cue_in sit one seam overlap outside these:
   // broadcast/stem-seam.ts)
   clipSec: number;
+  legacyTiming?: {
+    outgoingDrumsFadeStartSec: number;
+    incomingDrumsAtSec: number;
+    outgoingDrumLoopStartSec: number;
+    outgoingDrumLoopEndSec: number;
+    gainsDb: [number, number];
+  };
 }
 
 // Mix a pre-rendered transition WAV from two tracks' cached stems. Returns null
@@ -1091,7 +1103,18 @@ function coerceRenderResult(msg: WorkerMessage & { ok?: boolean }): RenderTransi
   const inCueSec = parseFinite(msg.in_cue_sec);
   const clipSec = parseFinite(msg.clip_sec);
   if (blendStartSec == null || inCueSec == null || clipSec == null) return null;
-  return { path: msg.path, blendStartSec, inCueSec, clipSec };
+  const outgoingDrumsFadeStartSec = parseFinite(msg.outgoing_drums_fade_start_sec);
+  const incomingDrumsAtSec = parseFinite(msg.incoming_drums_at_sec);
+  const outgoingDrumLoopStartSec = parseFinite(msg.outgoing_drum_loop_start_sec);
+  const outgoingDrumLoopEndSec = parseFinite(msg.outgoing_drum_loop_end_sec);
+  const gainsDb = Array.isArray(msg.gains_db) ? msg.gains_db.map(parseFinite) : [];
+  const legacyTiming = outgoingDrumsFadeStartSec != null && incomingDrumsAtSec != null
+    && outgoingDrumLoopStartSec != null && outgoingDrumLoopEndSec != null
+    && gainsDb.length === 2 && gainsDb[0] != null && gainsDb[1] != null
+    ? { outgoingDrumsFadeStartSec, incomingDrumsAtSec, outgoingDrumLoopStartSec, outgoingDrumLoopEndSec,
+      gainsDb: [gainsDb[0], gainsDb[1]] as [number, number] }
+    : undefined;
+  return { path: msg.path, blendStartSec, inCueSec, clipSec, ...(legacyTiming ? { legacyTiming } : {}) };
 }
 
 function localRenderTransition(payload: RenderTransitionPayload, timeoutMs: number): Promise<RenderTransitionResult | null> {

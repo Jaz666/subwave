@@ -62,6 +62,7 @@ function transitionTimingFor(id: string) {
       leadSec,
       beatsPlayback: blend.beatsPlayback,
       regular: blend.regular,
+      legacyTiming: blend.legacyTiming,
       preview: blend.preview,
       outgoingCueSec: blend.outCueSec,
       incomingCueSec,

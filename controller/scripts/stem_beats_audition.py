@@ -37,7 +37,7 @@ def _stretch(parts, total, anchors, scratch, deadline):
     sf.write(input_path, source * scale, SR, subtype="FLOAT")
     map_path.write_text("".join(f"{x} {y}\n" for x, y in anchors))
     try:
-        subprocess.run([binary, "-q", "-3", "--no-threads", "--ignore-clipping",
+        process = subprocess.run([binary, "-q", "-3", "--no-threads", "--ignore-clipping",
                         "--time", format(total / len(source), ".17g"), "--timemap", str(map_path),
                         str(input_path), str(output_path)], check=True, capture_output=True,
                         timeout=max(.1, deadline - time.monotonic()))
@@ -45,12 +45,18 @@ def _stretch(parts, total, anchors, scratch, deadline):
         raise TimeoutError("Stem Beats audition rendering exceeded its time budget") from error
     except (subprocess.SubprocessError, OSError) as error:
         raise RuntimeError("Stem Beats audition rendering failed") from error
+    diagnostics = process.stderr.decode(errors="replace")
+    if "NaN or Inf" in diagnostics or "no time stretch will happen" in diagnostics:
+        raise ValueError("The Stem Beats renderer did not honour the tempo map")
     audio, rate = sf.read(output_path, dtype="float32", always_2d=True)
-    if rate != SR or audio.shape != (total, source.shape[1]) or not np.isfinite(audio).all():
+    if (rate != SR or audio.shape[1] != source.shape[1]
+            or abs(len(audio) - total) > 2 or not np.isfinite(audio).all()):
         raise ValueError("Stem Beats audition renderer returned an invalid clip")
     if float(np.max(np.abs(audio))) >= .999:
         raise ValueError("Stem Beats audition renderer clipped")
-    audio /= scale
+    if len(audio) < total:
+        audio = np.pad(audio, ((0, total - len(audio)), (0, 0)), mode="edge")
+    audio = audio[:total] / scale
     return {name: audio[:, index * 2:index * 2 + 2].T for index, name in enumerate(STEMS)}
 
 
@@ -238,6 +244,10 @@ def render(req):
             anchors.append((out_source - prefix - 1, out_end - prefix - 1))
             sliced = {name: data[:, prefix:] for name, data in outgoing.items()}
             warped = _stretch(sliced, out_end - prefix, anchors, scratch, deadline)
+            seam = min(round(.05 * SR), start - prefix)
+            blend = np.linspace(0, 1, seam, dtype=np.float32)
+            for name in STEMS:
+                warped[name][:, :seam] = sliced[name][:, :seam] * (1 - blend) + warped[name][:, :seam] * blend
             outgoing = {name: np.concatenate((data[:, :prefix], warped[name]), axis=1)
                         for name, data in outgoing.items()}
         incoming_frames = frames - entry
@@ -264,10 +274,33 @@ def render(req):
             warped_in = _stretch(incoming, incoming_frames, anchors, scratch, deadline)
         if any(outgoing[name].shape[1] != out_end for name in STEMS):
             raise ValueError("Outgoing Stem Beats window differs from the planned render clock")
+        from subbeats_vocals import measure_vocals
+        from subbeats_vocal_confidence import assess_pair
+        vocal = assess_pair(measure_vocals(outgoing, SR), measure_vocals(warped_in, SR),
+                            dict(first=0., entry=entry / SR, out_end=out_end / SR,
+                                 end=frames / SR, rate=1., period=timing["tempoPeriodSeconds"]))
+        if vocal["status"] == "conflict":
+            raise ValueError(vocal["reason"])
+        spacing = req.get("vocal_spacing")
+        if spacing is not None:
+            start, end = (round(spacing[key] * SR) for key in ("startSec", "endSec"))
+            if entry <= start <= end - SR and end <= out_end:
+                fade = round(.4 * SR)
+                ramp = (.5 + .5 * np.cos(np.linspace(0, np.pi, fade))).astype(np.float32)
+                vocals = outgoing["vocals"].copy()
+                vocals[:, start:start + fade] *= ramp
+                vocals[:, start + fade:end - fade] = 0
+                vocals[:, end - fade:end] *= ramp[::-1]
+                outgoing["vocals"] = vocals
         if req.get("brightness") is True:
             _apply_brightness(outgoing, out_end, timing.get("tempoPeriodSeconds"))
         mix = _mix_beats(outgoing, warped_in, timing, req.get("mix_style"), out_level, in_level)
         _apply_seam_guards(mix, out_spec, in_spec, timing, out_level, in_level)
         with Path(output).open("xb") as file:
             sf.write(file, mix.T, SR, subtype="FLOAT", format="WAV")
-    return {"ok": True, "path": output, "clip_sec": frames / SR}
+        # Publish identical overlap samples at the metadata boundary.
+        seam = round(.3 * SR)
+        for name, audio in (("lead.wav", mix[:, :entry + seam]), ("entry.wav", mix[:, entry:])):
+            with Path(output).with_name(name).open("xb") as file:
+                sf.write(file, audio.T, SR, subtype="FLOAT", format="WAV")
+    return {"ok": True, "path": output, "clip_sec": frames / SR, "vocal": vocal}

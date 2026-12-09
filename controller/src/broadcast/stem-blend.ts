@@ -42,10 +42,13 @@ export type RegularStemPlayback = {
   incomingStartSec: number;
 };
 
+export type LegacyStemPlayback = NonNullable<analyzer.RenderTransitionResult['legacyTiming']>;
+
 interface BlendPlan extends ClipSeamCues {
   clipPath: string;
   clipSec: number;
   regular?: RegularStemPlayback;
+  legacyTiming?: LegacyStemPlayback;
   preview?: StemBeatsPreview;
   prepTiming?: StemPreparationTiming;
 }
@@ -266,6 +269,7 @@ export async function maybeRenderBlend(
     clipPath: result.path,
     ...cues,
     clipSec: result.clipSec,
+    legacyTiming: result.legacyTiming,
   };
 }
 

@@ -6,11 +6,14 @@ export type StemName = typeof STEM_NAMES[number];
 export type StemLanes = Record<StemName, { outgoing: number[]; incoming: number[] }>;
 export type StemTransition = {
   regular?: { id: string; gainsDb: [number, number]; style: 'drums-late' | 'rhythm-late' | 'vocals-late'; outgoingStartSec: number; incomingStartSec: number };
+  legacyTiming?: { outgoingDrumsFadeStartSec: number; incomingDrumsAtSec: number;
+    outgoingDrumLoopStartSec: number; outgoingDrumLoopEndSec: number; gainsDb: [number, number] };
   version?: 1 | 2; transitionId?: string;
   kind: 'stem-blend' | 'stem-beats'; durationSec: number; incomingAtSec: number;
-  incomingAiredAt?: string; markerOffsetSec?: number; outgoingUntilSec: number; outgoingId?: string; incomingId?: string;
+  clipAiredAt?: string; incomingAiredAt?: string; markerOffsetSec?: number; forecastOffsetSec?: number; outgoingUntilSec: number; outgoingId?: string; incomingId?: string;
   mixStyle?: 'long-blend' | 'short-exchange' | 'bass-swap' | 'drums-first';
   brightness?: boolean;
+  vocalSpacing?: { startSec: number; endSec: number };
   gainsDb?: [number, number]; outgoingGainDb?: number; incomingGainDb?: number;
   timing?: {
     sampleRate: number; outgoingStartSample: number; incomingEntryFrame: number; handoverFrame: number;
@@ -35,11 +38,11 @@ export const MIX_STYLE = {
 export const waveformKeys = {
   events: (id: string | undefined) => ['now-playing', 'visual-events', id] as const,
   stems: (transition: StemTransition) => ['now-playing', 'stem-detail', transition.outgoingId, transition.incomingId,
-    transition.kind, transition.regular, transition.timing, transition.sources, transition.durationSec] as const,
+    transition.kind, transition.regular, transition.legacyTiming, transition.timing, transition.sources, transition.durationSec] as const,
 };
 
 export function stemPairKey(transition: StemTransition): string {
-  return `${transition.outgoingId}/${transition.incomingId}/${transition.regular?.id ?? transition.timing?.outgoingStartSample ?? transition.durationSec}`;
+  return `${transition.outgoingId}/${transition.incomingId}/${transition.regular?.id ?? transition.legacyTiming?.incomingDrumsAtSec ?? transition.timing?.outgoingStartSample ?? transition.durationSec}`;
 }
 
 export function stemStyle(transition: StemTransition): string {
@@ -57,7 +60,11 @@ export function stemStyle(transition: StemTransition): string {
 
 export function stemStages(transition: StemTransition) {
   const timing = transition.timing;
-  const stages = [{at:0,label:'Outgoing lead'}, {at:transition.incomingAtSec,label:'Incoming opening enters'}];
+  const stages = transition.legacyTiming
+    ? [{at:0,label:'Incoming instruments enter'},
+      {at:transition.legacyTiming.outgoingDrumsFadeStartSec,label:'Outgoing drum loop fades'},
+      {at:transition.legacyTiming.incomingDrumsAtSec,label:'Incoming drums enter'}]
+    : [{at:0,label:'Outgoing lead'}, {at:transition.incomingAtSec,label:'Incoming opening enters'}];
   if (transition.regular) {
     const delay = transition.regular.style === 'vocals-late' ? .75 : .5;
     stages.push({at:delay*transition.durationSec,label:transition.regular.style === 'vocals-late'
@@ -121,6 +128,11 @@ export function stemVolumes(transition: StemTransition, stem: StemName, seconds:
         outgoing *= 1-exchange;
         incoming = seconds < transition.incomingAtSec ? 0 : exchange;
       }
+    } else if (transition.legacyTiming) {
+      const {outgoingDrumsFadeStartSec, incomingDrumsAtSec} = transition.legacyTiming;
+      const fadeDuration = Math.max(.03,incomingDrumsAtSec-outgoingDrumsFadeStartSec);
+      outgoing = stem === 'drums' ? clamp((incomingDrumsAtSec-seconds)/fadeDuration) : 0;
+      incoming = stem === 'drums' ? Number(seconds >= incomingDrumsAtSec) : 1;
     } else {
       // Regular Stem Blend carries outgoing DRUMS under incoming bass/melody/
       // vocals, then drops in incoming drums. Its internal bar timing is not
@@ -131,9 +143,15 @@ export function stemVolumes(transition: StemTransition, stem: StemName, seconds:
       outgoing *= 10 ** (-3/20); // borrowed groove sits below the incoming track
     }
   }
+  const spacing = transition.vocalSpacing;
+  if (spacing && stem === 'vocals' && seconds >= spacing.startSec && seconds < spacing.endSec) {
+    const phase = clamp(Math.min(seconds - spacing.startSec, spacing.endSec - seconds) / .4);
+    outgoing *= .5 + .5 * Math.cos(Math.PI * phase);
+  }
+  const gainsDb = transition.gainsDb ?? transition.legacyTiming?.gainsDb;
   return {
-    outgoing:outgoing*10**((transition.gainsDb?.[0] ?? transition.outgoingGainDb ?? 0)/20),
-    incoming:incoming*10**((transition.gainsDb?.[1] ?? transition.incomingGainDb ?? 0)/20),
+    outgoing:outgoing*10**((gainsDb?.[0] ?? transition.outgoingGainDb ?? (transition.legacyTiming ? -3 : 0))/20),
+    incoming:incoming*10**((gainsDb?.[1] ?? transition.incomingGainDb ?? 0)/20),
   };
 }
 
@@ -153,6 +171,11 @@ export function stemSourceSeconds(transition: StemTransition, side: 'outgoing' |
   if (seconds < 0 || seconds >= transition.durationSec) return null;
   if (side === 'outgoing' && seconds >= transition.outgoingUntilSec) return null;
   if (side === 'incoming' && transition.timing && seconds < transition.incomingAtSec) return null;
+  if (side === 'outgoing' && stem === 'drums' && transition.legacyTiming) {
+    const {outgoingDrumLoopStartSec, outgoingDrumLoopEndSec} = transition.legacyTiming;
+    const loopSec = outgoingDrumLoopEndSec-outgoingDrumLoopStartSec;
+    return loopSec > 0 ? outgoingDrumLoopStartSec + seconds % loopSec : null;
+  }
   const timing = transition.timing;
   const region = transition.sources?.[side];
   if (transition.regular) return (side === 'outgoing' ? transition.regular.outgoingStartSec : transition.regular.incomingStartSec)+seconds;

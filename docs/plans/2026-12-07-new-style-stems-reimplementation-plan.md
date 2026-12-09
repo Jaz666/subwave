@@ -499,10 +499,11 @@ implementation:
   a wider live gate only after the mixes are heard and approved.
 - **Review pair-local vocal and instrument treatments.** Vocal phrase spacing,
   instrumental prominence exchange, and high-frequency/midrange treatment for
-  Regular Stem Blend are not implemented on this branch. Any vocal detector or
-  masking experiment remains observational until a real on-air example is
-  matched to its source windows and listened to; vocal activity alone must not
-  become an automatic rejection gate.
+  Regular Stem Blend are not implemented on this branch. Following the
+  source-matched Working My Way Back To You → Runaway airing, Stem Beats now
+  rejects continuous measured vocal-stem overlap above 16 seconds even when
+  the words are unverified. Monitor this narrow gate for false positives;
+  broader vocal and masking experiments remain observational.
 - **Finish end-to-end acceptance.** Verify a Legacy Blend with Whole Track Beat
   Grids disabled, then cover source changes, swapped successors, insufficient
   source coverage, deadline expiry, cancellation/cleanup, and the

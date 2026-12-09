@@ -2441,8 +2441,9 @@ def render_transition(req):
     v1 preset — "beat carry": the outgoing track's last full-energy bar of
     drums (chosen from its measured tail bar grid, before the wind-down)
     keeps looping under the incoming track's opening bars, retriggered on
-    the INCOMING grid so the borrowed groove locks to the new tempo; the
-    incoming drums drop in hard on a downbeat; two full-mix bars later the
+    the INCOMING head grid so the borrowed groove locks to the new tempo.
+    Incoming drums drop on the first sustained, audible drum phrase after at
+    least four and at most eight carried bars; two full-mix bars later the
     clip hands off to the real track. blend_start lands on the END of the
     loop source bar, so the loop audibly continues the bar the listener
     just heard — the cut reads as a DJ move, not an edit."""
@@ -2522,11 +2523,32 @@ def render_transition(req):
         return {"ok": False, "error": "loop-too-short"}
 
     # --- Incoming side: bar grid, carry region, hand-off point ------------
-    CARRY_BARS = 4       # bars of borrowed groove under the new intro
+    CARRY_BARS = 4       # minimum bars of borrowed groove under the new intro
+    MAX_CARRY_BARS = 8   # keep a late drum entrance from turning into a rhythm gap
     TAIL_FULL_BARS = 2   # full-mix bars after the drop before the decoder hand-off
     in_bars = [b / 1000.0 for b in (in_spec.get("bars") or []) if 0.0 <= b / 1000.0 <= ANALYZE_SECONDS - 1.0]
-    if len(in_bars) < CARRY_BARS + TAIL_FULL_BARS + 1:
+    max_drop_bar = min(MAX_CARRY_BARS, len(in_bars) - TAIL_FULL_BARS - 1)
+    if max_drop_bar < CARRY_BARS:
         return {"ok": False, "error": "no-in-grid"}
+
+    # The cached intro can have several bars before its drums become audible.
+    # Dropping the carried groove at a fixed bar then creates a rhythm gap.
+    # Wait for a downbeat whose first beat and following bar both carry
+    # meaningful drum energy; otherwise this pair has no safe handoff here.
+    drum_rms, downbeat_rms = [], []
+    for k in range(max_drop_bar + 2):
+        b1 = int(in_bars[k] * sr)
+        b2 = min(int(in_bars[k + 1] * sr), head["drums"].shape[0])
+        bar = head["drums"][b1:b2]
+        drum_rms.append(float(np.sqrt(np.mean(np.square(bar)))) if bar.size else 0.0)
+        first_beat = bar[:max(1, bar.shape[0] // 4)]
+        downbeat_rms.append(float(np.sqrt(np.mean(np.square(first_beat)))) if first_beat.size else 0.0)
+    audible_threshold = max(0.002, max(drum_rms, default=0.0) * 0.12)
+    drop_bar = next((k for k in range(CARRY_BARS, max_drop_bar + 1)
+        if downbeat_rms[k] >= audible_threshold and drum_rms[k + 1] >= audible_threshold), None)
+    if drop_bar is None:
+        return {"ok": False, "error": "no-sustained-incoming-drums"}
+    CARRY_BARS = drop_bar
     carry_end_s = in_bars[CARRY_BARS]
     in_cue_s = in_bars[CARRY_BARS + TAIL_FULL_BARS]
     head_len_s = min(h.shape[0] for h in head.values()) / sr
@@ -2646,6 +2668,14 @@ def render_transition(req):
         "blend_start_sec": round(blend_start_s, 3),
         "in_cue_sec": round(in_cue_s, 3),
         "clip_sec": round(n / sr, 3),
+        "outgoing_drums_fade_start_sec": round(in_bars[CARRY_BARS - 1], 3),
+        "incoming_drums_at_sec": round(carry_end_s, 3),
+        "outgoing_drum_loop_start_sec": round(loop_b1 - tail_start_s, 3),
+        "outgoing_drum_loop_end_sec": round(loop_b2 - tail_start_s, 3),
+        "gains_db": [
+            round(float(20 * np.log10(g_out * duck)), 3),
+            round(float(20 * np.log10(g_in)), 3),
+        ],
     }
 
 
