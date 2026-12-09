@@ -456,11 +456,14 @@ committed, pushed, or deployed.
   extraction model match. Preserve source verification and keep partial, stale
   or failed extractions out of the reusable cache.
 - Define what the retention option does when the configured stem-cache budget
-  is full. Integrate writes, accounting, queued-track protection and eviction
-  with the existing stem-cache journal, budget and cleanup/sweep paths; protect
-  active render inputs and previews. Decide whether a full cache skips saving
-  the new extraction or evicts eligible older entries, and report the outcome
-  clearly. Do not require a library-wide re-separation to enable this option.
+  is full. Do not automatically evict existing stems to make room: use the
+  extracted windows for the current transition and preview, then discard them
+  if they cannot be retained. Present explicit, user-triggered cleanup choices
+  with estimated space to free, such as removing stems for rarely played
+  tracks, stale source/grid windows, or Legacy per-track stems. Route removals
+  through the existing stem-cache journal, accounting and cleanup paths, and
+  protect active render inputs and previews. Do not require a library-wide
+  re-separation to enable this option.
 - Add a separate operator action to remove Legacy per-track Stem files.
   First show a dry-run count and byte total, then require an explicit
   irreversible-action warning and multiple confirmations. Refuse removal
