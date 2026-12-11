@@ -10,7 +10,7 @@ import { createColorProbe, mix, readThemeRgb, watchTheme, type Rgb } from '../..
 import { MixingDeskStatusIcon } from './stems/MixingDeskStatusIcon';
 import styles from './MixingDesk.module.css';
 
-type Peaks = { durationSec: number; peaks: number[] };
+type Peaks = { durationSec: number; peaks: number[]; beatsMs?: number[]; downbeatsMs?: number[] };
 type DeskEvent = { airedAt: string; durationMs?: number; text?: string };
 type DeskTransition = {
   phase: 'upcoming' | 'active';
@@ -68,11 +68,12 @@ function Waveform({ peaks, progress }: { peaks: number[]; progress?: number }) {
   </svg>;
 }
 
-function TrackWave({ id, title, adminFetch, enabled, color, width, pxPerSec, visibleWidth, left, onError }: {
+function TrackWave({ id, title, adminFetch, enabled, showBeatMarks, color, width, pxPerSec, visibleWidth, left, onError }: {
   id: string;
   title: string;
   adminFetch: AdminFetch;
   enabled: boolean;
+  showBeatMarks: boolean;
   color: Rgb;
   width: number;
   pxPerSec: number;
@@ -86,6 +87,7 @@ function TrackWave({ id, title, adminFetch, enabled, color, width, pxPerSec, vis
   const options = useRef({ width, pxPerSec, color });
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [beatGrid, setBeatGrid] = useState<{ beatsMs: number[]; downbeatsMs: number[] } | null>(null);
 
   useLayoutEffect(() => {
     segment.current?.style.setProperty('width', `${Math.max(1, visibleWidth)}px`);
@@ -109,6 +111,7 @@ function TrackWave({ id, title, adminFetch, enabled, color, width, pxPerSec, vis
         const response = await adminResponse(adminFetch, `/now-playing/waveform-peaks?id=${encodeURIComponent(id)}`, { signal: abort.signal });
         const waveform = await response.json() as Peaks;
         if (abort.signal.aborted || !host.current) return;
+        setBeatGrid({ beatsMs: waveform.beatsMs ?? [], downbeatsMs: waveform.downbeatsMs ?? [] });
         const { default: WaveSurfer } = await import('wavesurfer.js');
         if (abort.signal.aborted || !host.current) return;
         const current = options.current;
@@ -149,9 +152,20 @@ function TrackWave({ id, title, adminFetch, enabled, color, width, pxPerSec, vis
     };
   }, [adminFetch, enabled, id, onError]);
 
+  const downbeats = useMemo(() => new Set(beatGrid?.downbeatsMs ?? []), [beatGrid]);
+
   return <div ref={segment} className={styles.segment} role="img" aria-label={`Waveform for ${title}`} title={title}
     style={{ left, width: Math.max(1, visibleWidth) }}>
     <div ref={host} className="h-full" style={{ width: Math.max(1, width) }} />
+    {showBeatMarks && beatGrid?.beatsMs.length ? <svg className={styles.beatOverlay}
+      viewBox={`0 0 ${Math.max(1, width)} 44`} preserveAspectRatio="none" aria-hidden="true">
+      {beatGrid.beatsMs.map((at, index) => {
+        const downbeat = downbeats.has(at);
+        const x = at / 1000 * pxPerSec;
+        return <line key={`${at}-${index}`} className={downbeat ? styles.downbeatTick : styles.beatTick}
+          x1={x} x2={x} y1="0" y2={downbeat ? 14 : 6} />;
+      })}
+    </svg> : null}
     {!enabled && <div className="absolute inset-0 flex items-center px-2 text-[10px] text-muted">Waveform loads when the station feed is ready.</div>}
     {enabled && loading && <div className="absolute inset-0 animate-pulse border-y border-dashed border-ink/20" aria-label="Loading waveform" />}
     {enabled && failed && <div className="absolute inset-0 flex items-center gap-2 border-y border-dashed border-ink/20 bg-[var(--bg)] px-2 text-[11px] text-muted"><Waves size={14} /> Waveform unavailable</div>}
@@ -197,6 +211,7 @@ export default function MixingDesk() {
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
   const [syncReady, setSyncReady] = useState(false);
   const [autoPreview, setAutoPreview] = useState(false);
+  const [showBeatMarks, setShowBeatMarks] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [message, setMessage] = useState('');
   useEffect(() => {
@@ -420,6 +435,7 @@ export default function MixingDesk() {
     <div ref={viewport} className={styles.viewport} aria-label="Scrolling recent, current, and next track waveforms">
       <div ref={waveformTimeline} className={styles.timeline} style={{ width: timelineWidth }}>
         {segments.map(segment => <TrackWave key={`${segment.id}-${segment.startAt}`} id={segment.id} title={segment.label} adminFetch={adminFetch} enabled={ready}
+          showBeatMarks={showBeatMarks}
           color={segment.color} width={segment.duration * scale} visibleWidth={segment.duration * scale}
           pxPerSec={scale} left={timelineX(segment.startAt)} onError={onWaveError} />)}
       </div>
@@ -457,6 +473,10 @@ export default function MixingDesk() {
           <button type="button" onClick={() => setSyncOffsetMs(0)} disabled={syncOffsetMs === 0}
             className="h-7 border border-ink/25 px-2 text-ink disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink">Reset</button>
         </div>
+        <button type="button" aria-pressed={showBeatMarks}
+          title="Show measured beat ticks and stronger bar downbeats where a whole-track grid is saved"
+          onClick={() => setShowBeatMarks(value => !value)}
+          className={`h-7 px-2 font-semibold ${showBeatMarks ? 'text-[var(--accent)]' : 'text-muted'} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink`}>Beats</button>
         <button type="button" aria-pressed={autoPreview} title="Automatically expand the stem preview during the transition"
           onClick={() => setAutoPreview(value => !value)} className={`min-h-7 px-2 font-semibold ${autoPreview ? 'text-[var(--accent)]' : 'text-muted'} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink`}>Auto</button>
         {previewPair && <button type="button" aria-expanded={showPreview} onClick={() => {

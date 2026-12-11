@@ -29,7 +29,7 @@ const FRAME_BYTES = 4;
 const MAX_INPUT_BYTES = 256 * 1024 * 1024;
 const MAX_PCM_BYTES = 64 * 1024 * 1024;
 const MAX_CACHE = 128;
-type Peaks = { durationSec: number; peaks: number[] };
+type Peaks = { durationSec: number; peaks: number[]; beatsMs?: number[]; downbeatsMs?: number[] };
 
 const cache = new Map<string, Peaks>();
 const pending = new Map<string, Promise<Peaks>>();
@@ -479,7 +479,12 @@ router.get('/now-playing/waveform-peaks', requireAdmin, async (req, res) => {
   try {
     const waveform = await loadPeaks(id, abort.signal);
     if (abort.signal.aborted) return;
-    res.set('Cache-Control', 'no-store').json(waveform);
+    const grid = cachedWholeBeatGrid(id);
+    res.set('Cache-Control', 'no-store').json({
+      ...waveform,
+      beatsMs: grid?.beatsMs ?? [],
+      downbeatsMs: grid?.downbeatsMs ?? [],
+    });
   } catch (error) {
     if (abort.signal.aborted) return;
     res.status(503).json({ error: error instanceof Error ? error.message : 'Track waveform is unavailable.' });

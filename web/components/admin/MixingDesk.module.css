@@ -71,6 +71,22 @@
   overflow: hidden;
 }
 
+.beatOverlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.beatTick {
+  stroke: color-mix(in oklab, var(--ink) 55%, transparent);
+  stroke-width: 1;
+}
+
+.downbeatTick {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
 .playhead {
   position: absolute;
   z-index: 4;

@@ -15,6 +15,7 @@ const PAGE_SIZE = 25;
 // Matches the backfill endpoint's explicit trackIds limit.
 const MAX_PREP_TRACKS = 5000;
 const CUE_TEST_PLAYLIST_NAME = 'Stem Beats Cue Test';
+const NEW_PLAYLIST_TARGET = '__new__';
 const selectClassName = 'h-10 w-full min-w-0 border border-input bg-field px-3 text-[13px] text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none';
 type CueFilter = 'all' | 'incoming' | 'outgoing' | 'both' | 'missing-one-side' | 'none' | 'unscanned';
 
@@ -41,6 +42,8 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
   const [artist, setArtist] = useState('');
   const [track, setTrack] = useState('');
   const [playlistId, setPlaylistId] = useState('');
+  const [saveTarget, setSaveTarget] = useState(NEW_PLAYLIST_TARGET);
+  const [newPlaylistName, setNewPlaylistName] = useState(CUE_TEST_PLAYLIST_NAME);
   const [cueFilter, setCueFilter] = useState<CueFilter>('all');
   const [showUnscanned, setShowUnscanned] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -136,30 +139,40 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
   };
 
   const saveCueTestPlaylist = async () => {
-    if (saveBusy || loading || error || saveDisabled || !filtered.length || playlists.isError) return;
+    const name = saveTarget === NEW_PLAYLIST_TARGET ? newPlaylistName.trim() : '';
+    if (saveBusy || loading || error || saveDisabled || !filtered.length || playlists.isError
+      || (saveTarget === NEW_PLAYLIST_TARGET && !name)) return;
     const tracksToSave = filtered;
     setSaveBusy(true);
     setFeedback('');
     try {
       const latest = await playlists.refetch();
       if (latest.isError) throw new Error('Navidrome playlists could not be loaded.');
-      const existing = latest.data?.find(item => item.name.trim().toLocaleLowerCase()
-        === CUE_TEST_PLAYLIST_NAME.toLocaleLowerCase());
-      if (existing?.synced) {
-        throw new Error(`“${CUE_TEST_PLAYLIST_NAME}” is managed by a saved recipe. Rename that playlist before replacing it.`);
+      const existing = saveTarget === NEW_PLAYLIST_TARGET
+        ? latest.data?.find(item => item.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase())
+        : latest.data?.find(item => item.id === saveTarget);
+      if (saveTarget !== NEW_PLAYLIST_TARGET && !existing) {
+        throw new Error('That Navidrome playlist is no longer available. Refresh the page and choose it again.');
       }
+      if (existing?.synced && saveTarget !== NEW_PLAYLIST_TARGET) {
+        throw new Error(`“${existing.name}” is managed by a saved recipe and cannot be replaced here.`);
+      }
+      if (saveTarget === NEW_PLAYLIST_TARGET && existing) {
+        throw new Error(`“${name}” already exists. Choose it from the playlist list to replace its contents.`);
+      }
+      const targetName = existing?.name || name;
       const result = await adminJson<{ playlist?: { id?: string } | null }>(adminFetch, '/playlists', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: CUE_TEST_PLAYLIST_NAME,
+          name: targetName,
           songIds: tracksToSave.map(item => item.id),
-          playlistId: existing?.id,
+          playlistId: saveTarget === NEW_PLAYLIST_TARGET ? undefined : existing?.id,
           keepInSync: false,
         }),
       });
-      const playlistId = existing?.id || result.playlist?.id;
-      await refreshPlaylistCatalogues(queryClient, playlistId ? [playlistId] : []);
-      setFeedback(`Saved ${tracksToSave.length.toLocaleString()} filtered tracks to “${CUE_TEST_PLAYLIST_NAME}”.`);
+      const savedPlaylistId = existing?.id || result.playlist?.id;
+      await refreshPlaylistCatalogues(queryClient, savedPlaylistId ? [savedPlaylistId] : []);
+      setFeedback(`Saved ${tracksToSave.length.toLocaleString()} filtered tracks to “${targetName}”.`);
     } catch (reason) {
       setFeedback(reason instanceof Error ? reason.message : 'The cue-ready playlist could not be saved.');
     } finally {
@@ -191,7 +204,8 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
       </div>
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" className="min-h-9"
-          disabled={saveBusy || loading || error || saveDisabled || !filtered.length || playlists.isPending || playlists.isError}
+          disabled={saveBusy || loading || error || saveDisabled || !filtered.length || playlists.isPending || playlists.isError
+            || (saveTarget === NEW_PLAYLIST_TARGET && !newPlaylistName.trim())}
           onClick={() => void saveCueTestPlaylist()}>
           <ListPlus size={14} />
           {saveBusy ? 'Saving playlist…' : `Save filtered playlist (${filtered.length.toLocaleString()})`}
@@ -202,6 +216,21 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
             : `Scan selection${selectedIds.length ? ` (${selectedIds.length.toLocaleString()})` : ''}`}
         </Button>
       </div>
+    </div>
+    <div className="grid gap-2 sm:grid-cols-2">
+      <label className="grid gap-1 text-[11px] text-muted">Save playlist to
+        <select aria-label="Choose playlist to save filtered tracks to" className={selectClassName}
+          value={saveTarget} onChange={event => setSaveTarget(event.target.value)}>
+          <option value={NEW_PLAYLIST_TARGET}>Create a new playlist…</option>
+          {playlists.data?.map(item => <option key={item.id} value={item.id} disabled={item.synced}>
+            {item.name}{item.synced ? ' · recipe-managed' : ''}
+          </option>)}
+        </select>
+      </label>
+      {saveTarget === NEW_PLAYLIST_TARGET && <label className="grid gap-1 text-[11px] text-muted">New playlist name
+        <Input aria-label="New playlist name" maxLength={120} value={newPlaylistName}
+          onChange={event => setNewPlaylistName(event.target.value)} />
+      </label>}
     </div>
 
     {!playlistId && <label className="flex w-fit items-center gap-2 text-xs text-muted">
@@ -262,7 +291,7 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
 
     {playlists.isError && <p className="text-sm text-destructive" role="alert">Navidrome playlists could not be loaded.</p>}
     <p className="text-xs text-muted">
-      Saves the filtered tracks to the Navidrome playlist “{CUE_TEST_PLAYLIST_NAME}”. Choose “Both cues” to save only tracks with head and tail cues; the other filters narrow the playlist too. Saving again refreshes its contents.
+      Saves the filtered tracks to the selected playlist, replacing its contents, or creates the named playlist. Choose “Both cues” to save only tracks with head and tail cues; the other filters narrow the playlist too.
     </p>
     {playlistError && <p className="text-sm text-destructive" role="alert">Tracks from this playlist could not be loaded.</p>}
     {playlistLoading && <p className="text-sm text-muted" role="status">Loading playlist tracks…</p>}
