@@ -96,7 +96,7 @@ function cssRgb([r, g, b]: readonly number[]): string {
 }
 
 function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, playedSeconds, onDuration, onError,
-  sourceIn = 0, mixClip, showBeatMarks }: {
+  sourceIn = 0, mixClip }: {
   id: string;
   adminFetch: (path: string, init?: RequestInit) => Promise<Response>;
   color: string;
@@ -107,7 +107,6 @@ function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, played
   playedSeconds?: number;
   onDuration: (id: string, seconds: number) => void;
   onError: () => void;
-  showBeatMarks: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const segment = useRef<HTMLDivElement>(null);
@@ -140,10 +139,17 @@ function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, played
         // admin-query-imperative: now-playing-waveform-peaks
         const endpoint = mixClip ? `/now-playing/stem-mix-peaks?clip=${encodeURIComponent(mixClip)}`
           : `/now-playing/waveform-peaks?id=${encodeURIComponent(id)}`;
-        const response = await adminResponse(adminFetch, endpoint, { signal: abort.signal });
+        const [response, gridResponse] = await Promise.all([
+          adminResponse(adminFetch, endpoint, { signal: abort.signal }),
+          mixClip
+            ? adminResponse(adminFetch, `/now-playing/waveform-peaks?id=${encodeURIComponent(id)}`, { signal: abort.signal })
+              .then(result => result.json() as Promise<WaveformPeakResponse>).catch(() => null)
+            : Promise.resolve(null),
+        ]);
         const waveform = await response.json() as WaveformPeakResponse;
         if (abort.signal.aborted || !host.current) return;
-        if (!mixClip) setBeatGrid({ beatsMs: waveform.beatsMs ?? [], downbeatsMs: waveform.downbeatsMs ?? [] });
+        const grid = mixClip ? gridResponse : waveform;
+        if (grid) setBeatGrid({ beatsMs: grid.beatsMs ?? [], downbeatsMs: grid.downbeatsMs ?? [] });
         const { default: WaveSurfer } = await import('wavesurfer.js');
         if (abort.signal.aborted || !host.current) return;
         const options = renderOptions.current;
@@ -194,18 +200,15 @@ function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, played
 
   return <div ref={segment} className={styles.segment} data-track-id={id}>
     {missingMix && <span className="text-muted">Stem transition</span>}
-    <div ref={host} className="h-full" />
-    {showBeatMarks && !mixClip && beatGrid?.beatsMs.length ? <svg className={styles.beatOverlay}
-      viewBox={`0 0 ${Math.max(1, visibleWidth)} 44`} preserveAspectRatio="none" aria-hidden="true">
+    <div ref={host} className={styles.waveformHost} />
+    {beatGrid?.beatsMs.length ? <svg className={styles.beatOverlay}
+      viewBox={`0 0 ${Math.max(1, visibleWidth)} 59`} preserveAspectRatio="none" aria-hidden="true">
       {beatGrid.beatsMs.map((at, index) => {
         const x = (at / 1000 - sourceIn) * pxPerSec;
         if (x < 0 || x > visibleWidth) return null;
         const downbeat = downbeats.has(at);
-        return <g key={`${at}-${index}`}>
-          <line className={styles.beatTickOutline} x1={x} x2={x} y1={downbeat ? 0 : 7} y2={downbeat ? 44 : 23} />
-          <line className={downbeat ? styles.downbeatTick : styles.beatTick}
-            x1={x} x2={x} y1={downbeat ? 0 : 7} y2={downbeat ? 44 : 23} />
-        </g>;
+        return <line key={`${at}-${index}`} className={downbeat ? styles.downbeatTick : styles.beatTick}
+          x1={x} x2={x} y1="1" y2={downbeat ? 14 : 6} />;
       })}
     </svg> : null}
   </div>;
@@ -235,7 +238,6 @@ export default function NowPlayingWaveform() {
   const [message, setMessage] = useState('');
   const [expandedPair, setExpandedPair] = useState<string | null>(null);
   const [autoPreview, setAutoPreview] = useState(false);
-  const [showBeatMarks, setShowBeatMarks] = useState(false);
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
   const [syncReady, setSyncReady] = useState(false);
   const currentId = nowPlaying?.subsonic_id;
@@ -572,9 +574,6 @@ export default function NowPlayingWaveform() {
         <span className={styles.estimatedLegend}><i aria-hidden="true" ref={element => {
           if (element) element.style.setProperty('--marker-color', colors.current);
         }} />Estimated speech</span>
-        <button type="button" className={styles.beatToggle} aria-pressed={showBeatMarks}
-          title="Show measured beat ticks and stronger bar downbeats where a whole-track grid is saved"
-          onClick={() => setShowBeatMarks(value => !value)}>Beats</button>
         {preparedSpeech && <span className={styles.preparedSpeech} title="Prepared speech can still be dropped before it airs." role="status">Speech ready</span>}
         {speechPreparing && <span className={styles.preparedSpeech} role="status">Speech preparing</span>}
         <span className={styles.trackTime} aria-label="Listener playback time"
@@ -604,16 +603,15 @@ export default function NowPlayingWaveform() {
             return [
               ...(clip && clipSpan > 0 ? [<DeckSegment key={clip.file} id={track.id} mixClip={clip.file}
                 adminFetch={adminFetch} color={color} pxPerSec={pxPerSec} expectedDuration={clip.seconds}
-                playedSeconds={clipSpan} onDuration={updateTrackDuration} onError={onError}
-                showBeatMarks={showBeatMarks} />] : []),
+                playedSeconds={clipSpan} sourceIn={audio?.sourceIn}
+                onDuration={updateTrackDuration} onError={onError} />] : []),
               <DeckSegment key={track.id} id={track.id} adminFetch={adminFetch} color={color} pxPerSec={pxPerSec}
                 expectedDuration={track.duration} playedSeconds={sourceSeconds}
-                sourceIn={audio?.sourceIn} onDuration={updateTrackDuration} onError={onError}
-                showBeatMarks={showBeatMarks} />,
+                sourceIn={audio?.sourceIn} onDuration={updateTrackDuration} onError={onError} />,
               ...(audio?.lead && leadSpan > 0 ? [<DeckSegment key={audio.lead.file} id={track.id}
                 mixClip={audio.lead.file} adminFetch={adminFetch} color={color} pxPerSec={pxPerSec}
-                expectedDuration={audio.lead.seconds} playedSeconds={leadSpan}
-                onDuration={updateTrackDuration} onError={onError} showBeatMarks={showBeatMarks} />] : []),
+                expectedDuration={audio.lead.seconds} playedSeconds={leadSpan} sourceIn={audio.sourceIn}
+                onDuration={updateTrackDuration} onError={onError} />] : []),
             ];
           })}
           <div ref={trailingPadding} className="shrink-0" aria-hidden="true" />

@@ -21,12 +21,17 @@
 .segment,
 .timeline {
   position: relative;
-  height: 44px;
+  height: 59px;
 }
 
 .segment {
   flex-shrink: 0;
   overflow: hidden;
+}
+
+.waveformHost {
+  height: 44px;
+  margin-top: 15px;
 }
 
 .beatOverlay {
@@ -38,44 +43,14 @@
   pointer-events: none;
 }
 
-.beatTickOutline {
-  stroke: var(--bg);
-  stroke-width: 3.5;
-  stroke-linecap: round;
-  opacity: 0.9;
-}
-
 .beatTick {
-  stroke: var(--ink);
-  stroke-width: 1.5;
-  stroke-linecap: round;
+  stroke: color-mix(in oklab, var(--ink) 55%, transparent);
+  stroke-width: 1;
 }
 
 .downbeatTick {
-  stroke: var(--accent-2);
-  stroke-width: 2;
-  stroke-linecap: round;
-}
-
-.beatToggle {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid color-mix(in oklab, var(--ink) 18%, transparent);
-  border-radius: 3px;
-  padding-inline: 5px;
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 1.5;
-}
-
-.beatToggle[aria-pressed="true"] {
-  border-color: color-mix(in oklab, var(--accent) 55%, transparent);
-  color: var(--accent);
-}
-
-.beatToggle:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 2px;
+  stroke: var(--accent);
+  stroke-width: 1.5;
 }
 
 .timeline {
