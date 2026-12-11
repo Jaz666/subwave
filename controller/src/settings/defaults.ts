@@ -779,6 +779,7 @@ export const DEFAULTS = {
     stemsEnabled: true,
     stemsStyle: 'legacy' as 'legacy' | 'new-style',
     newStyleStemBlends: false,
+    cacheNewStyleStems: false,
     // Hold each queued pick unsent until its successor is known (or the on-air
     // track nears its end), so its exit stamps — adaptive crossfade length, and
     // stem-blend clips — can be sized for the actual pair (#749). Kill-switch: off

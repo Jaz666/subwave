@@ -190,8 +190,9 @@ def demucs_model(have_diffq=None):
     don't ship diffq (non-commercial licence, sdist-only build), so a `_q` name
     would make demucs fatal() at load and switch vocal activity off for the run.
     Swap it for the default instead, with one line saying so: the station keeps
-    its vocal ranges and stems. Nothing downstream keys on the model name: stems
-    are filed by source name, and both models write drums/bass/other/vocals.
+    its vocal ranges and stems. Legacy stems are filed by source name and
+    both models write the same four instruments. Retained pick-time windows
+    include the resolved model in their lookup key.
     Only when diffq is missing, though: a worker run outside the images with
     diffq installed keeps the model it asked for. `have_diffq` is the test seam;
     None probes with find_spec, which imports nothing."""
@@ -4675,6 +4676,48 @@ def whole_beat_grid_facet(librosa, req, name):
         _remove_owned_download(owned, path)
 
 
+def restore_pick_window(destination, window, side, start, end, source, edge_samples):
+    cache_key = window.get("cacheKey")
+    if not isinstance(cache_key, str) or not re.fullmatch(r"[0-9a-f]{64}", cache_key):
+        return False
+    workspace = os.path.dirname(destination)
+    parent = os.path.dirname(workspace)
+    feature = os.path.dirname(parent)
+    if (not os.path.basename(workspace).startswith(".pick-")
+            or os.path.basename(parent) != "pick-time" or os.path.basename(feature) != "stembeats"):
+        return False
+    model_key = hashlib.sha256(DEMUCS_MODEL.encode()).hexdigest()
+    retained = os.path.join(os.path.dirname(feature), f".pick-window-v1-{cache_key}-{model_key}")
+    names = [f"{side}-{stem}.flac" for stem in ("drums", "bass", "other", "vocals")]
+    if edge_samples:
+        names.append("original-edge.flac")
+    try:
+        if os.path.islink(retained) or not os.path.isdir(retained):
+            return False
+        manifest = os.path.join(retained, "window.json")
+        if os.path.islink(manifest) or not os.path.isfile(manifest):
+            return False
+        with open(manifest, encoding="utf-8") as file:
+            metadata = json.load(file)
+        canonical = {key: value for key, value in metadata.items() if key != "model"}
+        encoded = json.dumps(canonical, ensure_ascii=False, separators=(",", ":")).encode()
+        if metadata.get("model") != DEMUCS_MODEL or hashlib.sha256(encoded).hexdigest() != cache_key:
+            return False
+        expected = dict(side=side, startSample=start, endSample=end, sha256=source["sha256"],
+                        bytes=source["bytes"], edgeSamples=edge_samples)
+        if any(metadata.get(key) != value for key, value in expected.items()):
+            return False
+        files = [os.path.join(retained, name) for name in names]
+        if any(os.path.islink(file) or not os.path.isfile(file) or os.path.getsize(file) == 0 for file in files):
+            return False
+        for file, name in zip(files, names):
+            with shared_output(os.path.join(destination, name)) as tmp:
+                shutil.copyfile(file, tmp)
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def stem_beats_window_facet(librosa, req):
     """Separate a source-bound, sample-exact window into a private workspace."""
     import numpy as np
@@ -4711,6 +4754,12 @@ def stem_beats_window_facet(librosa, req):
         if source_fingerprint(path, True) != source:
             return _failed("Stem Beats source differs from the planned recording")
         source_ms = round((time.perf_counter() - started) * 1000)
+        if restore_pick_window(destination, window, side, start, end, source, edge_samples):
+            return _ok({"stem_beats_window": {
+                "side": side, "startSample": start, "endSample": end, "source": source,
+                "sampleRate": DEMUCS_SR, "model": DEMUCS_MODEL,
+                "sourceMs": source_ms, "extractionMs": 0,
+            }})
         started = time.perf_counter()
         counted = extract_window_by_count(path, start / DEMUCS_SR, (end - start) / DEMUCS_SR)
         try:
@@ -4821,6 +4870,24 @@ def whole_file_once(stream_in, stream_out):
     stream_out.flush()
 
 
+@contextlib.contextmanager
+def stem_cache_lease(req):
+    # Hold the actual worker's read lease even if its HTTP caller times out.
+    filename = req.get("stem_cache_gate")
+    if not filename:
+        yield
+        return
+    import sqlite3
+    from pathlib import Path
+
+    if not isinstance(filename, str) or not os.path.isabs(filename) or os.path.basename(filename) != "stem-cache-gate.db":
+        raise ValueError("Invalid stem cache gate")
+    with contextlib.closing(sqlite3.connect(Path(filename).as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.execute("BEGIN")
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        yield
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "--whole-file":
         sys.stderr = RedactingStream(sys.stderr)
@@ -4923,7 +4990,9 @@ def main():
         # op key; a pure mix of cached stems, seconds of CPU, no model.
         if req.get("op") == "render_transition":
             try:
-                emit({"id": rid, **render_transition(req)})
+                with stem_cache_lease(req):
+                    result = render_transition(req)
+                emit({"id": rid, **result})
             except Exception as e:  # noqa: BLE001 — one bad render never kills the worker
                 emit({"id": rid, "ok": False, "error": str(e)})
             continue
@@ -4967,30 +5036,31 @@ def main():
             # (#1204). The heavy clock is stamped inside get_embedder /
             # get_vocal_detector; _model_lock is what keeps an unload from
             # racing this request.
-            heavy_before = _heavy_last_used
-            if facets is not None:
+            with stem_cache_lease(req):
+                heavy_before = _heavy_last_used
+                if facets is not None:
+                    with _model_lock:
+                        result = analyze_facet_request(librosa, req)
+                        if _heavy_last_used != heavy_before:
+                            _touch_heavy()
+                    emit({"id": rid, "ok": True, **result})
+                    continue
                 with _model_lock:
-                    result = analyze_facet_request(librosa, req)
+                    result = analyze(
+                        librosa, url=url, path=path,
+                        embed=req.get("embed"), vocal=req.get("vocal"),
+                        complete=req.get("complete"), stems_dir=req.get("stems_dir"),
+                        embedding_only=req.get("embedding_only") is True,
+                        stems_require_marker=req.get("stems_require_marker") is True,
+                        tail_window=req.get("tail_window"), stream_url=req.get("stream_url"),
+                        source_size=req.get("source_size"),
+                    )
+                    # If a getter stamped the clock, this request DID use a model —
+                    # re-stamp so the countdown starts from the end of the work, not
+                    # its start (Demucs on a long track holds the lock for minutes).
                     if _heavy_last_used != heavy_before:
                         _touch_heavy()
                 emit({"id": rid, "ok": True, **result})
-                continue
-            with _model_lock:
-                result = analyze(
-                    librosa, url=url, path=path,
-                    embed=req.get("embed"), vocal=req.get("vocal"),
-                    complete=req.get("complete"), stems_dir=req.get("stems_dir"),
-                    embedding_only=req.get("embedding_only") is True,
-                    stems_require_marker=req.get("stems_require_marker") is True,
-                    tail_window=req.get("tail_window"), stream_url=req.get("stream_url"),
-                    source_size=req.get("source_size"),
-                )
-                # If a getter stamped the clock, this request DID use a model —
-                # re-stamp so the countdown starts from the end of the work, not
-                # its start (Demucs on a long track holds the lock for minutes).
-                if _heavy_last_used != heavy_before:
-                    _touch_heavy()
-            emit({"id": rid, "ok": True, **result})
         except Exception as e:
             emit({"id": rid, "ok": False, "error": str(e)})
 

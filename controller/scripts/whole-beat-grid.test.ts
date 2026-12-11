@@ -57,6 +57,7 @@ const sidecar = createServer(async (req, res) => {
     for (const name of ['drums', 'bass', 'other', 'vocals']) {
       await writeFile(join(destination, `${window.side}-${name}.flac`), 'fixture');
     }
+    if (window.originalEdgeSamples) await writeFile(join(destination, 'original-edge.flac'), 'fixture');
     return answer({ stem_beats_window: { ...window, sampleRate: 44100, model: 'htdemucs' } });
   }
   if (facet === 'stem_beats_cues') {

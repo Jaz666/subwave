@@ -24,6 +24,7 @@
 // (budgetVeto): a pick-time write may take a full cache a bounded way over,
 // for the hourly sweep to evict back down.
 
+import { claimStemCacheGate } from '../music/stem-cache-gate.js';
 import { readFile, rm } from 'node:fs/promises';
 import { config } from '../config.js';
 import * as settings from '../settings.js';
@@ -154,7 +155,13 @@ async function attempt(
     // Claimed before the first await, so a second call can't pass the gate too.
     claimed = id;
     try {
-      return await separate(id, title, opts);
+      const release = claimStemCacheGate();
+      if (!release) return { ran: false, veto: 'in-flight' };
+      try {
+        return await separate(id, title, opts);
+      } finally {
+        release();
+      }
     } finally {
       claimed = null;
     }

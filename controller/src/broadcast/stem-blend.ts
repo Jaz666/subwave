@@ -2,6 +2,7 @@
 // Any miss or failure leaves the normal pair-aware crossfade available.
 // docs/stem-transitions-research.md.
 
+import { claimStemCacheGate } from '../music/stem-cache-gate.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises';
@@ -16,7 +17,7 @@ import * as loudness from '../music/loudness.js';
 import * as stemCache from '../music/stem-cache.js';
 import { stemPreparationTiming, withVerifiedStemWindows, type StemBeatsPreview, type StemPreparationTiming } from '../music/stem-beats-extraction.js';
 import { planRegularStemBlend, type RegularStemBlendStyle } from './regular-stem-plan.js';
-import { cachedWholeBeatGrid } from '../music/whole-beat-grid.js';
+import { cachedWholeBeatGridEvidence } from '../music/whole-beat-grid.js';
 import { bulkPassRunning } from '../music/tagger-lock.js';
 import { separationInFlight } from './pick-stems.js';
 import { renderStandsDown } from './pick-stems-policy.js';
@@ -88,11 +89,16 @@ async function renderRegularBlend(
   const inId = inTrack.id!;
   const readPlan = () => {
     const sides = blendSides(outId, inId);
-    const outGrid = cachedWholeBeatGrid(outTrack.id);
-    const inGrid = cachedWholeBeatGrid(inTrack.id);
-    return sides && outGrid && inGrid
-      ? planRegularStemBlend(sides.out, sides.inn, outGrid, inGrid, opts.outTrimEndSec)
+    const outGrid = cachedWholeBeatGridEvidence(outTrack.id);
+    const inGrid = cachedWholeBeatGridEvidence(inTrack.id);
+    const plan = sides && outGrid && inGrid
+      ? planRegularStemBlend(sides.out, sides.inn, outGrid.grid, inGrid.grid, opts.outTrimEndSec)
       : null;
+    return plan && {
+      ...plan,
+      outgoing: { ...plan.outgoing, revision: outGrid?.revision },
+      incoming: { ...plan.incoming, revision: inGrid?.revision },
+    };
   };
   const plan = readPlan();
   if (!plan) {
@@ -148,7 +154,7 @@ async function renderRegularBlend(
         preview: { ...windows, directory: path.dirname(windows.outgoing.directory),
           outgoingTrackId: outId, incomingTrackId: inId },
       };
-    }, { retainOnSuccess: true });
+    }, { retainOnSuccess: true, cacheFeature: 'stem-blend' });
   } catch (err) {
     await unlink(stagedPath).catch(() => {});
     await unlink(clipPath).catch(() => {});
@@ -197,7 +203,26 @@ export async function maybeRenderBlend(
       Date.now() + Math.min(windowMs, 240_000), opts);
   }
 
-  const sides = blendSides(outTrack.id, inTrack.id);
+  const release = claimStemCacheGate();
+  if (!release) return miss('explicit stem cache cleanup is running');
+  try {
+    return await renderLegacyBlend(outTrack, inTrack, windowMs, opts, miss);
+  } finally {
+    release();
+  }
+}
+
+async function renderLegacyBlend(
+  outTrack: BlendTrack,
+  inTrack: BlendTrack,
+  windowMs: number,
+  opts: BlendOptions,
+  miss: (reason: string) => null,
+): Promise<BlendPlan | null> {
+  const s = settings.get();
+  const outId = outTrack.id!;
+  const inId = inTrack.id!;
+  const sides = blendSides(outId, inId);
   if (!sides) return miss('library analysis is missing');
   const { out, inn } = sides;
   if (!out.outro?.bars?.length || !out.durationSec || !inn.bars?.length) {
@@ -211,8 +236,8 @@ export async function maybeRenderBlend(
   }
   // Cache-hit-only: both windows must already be separated.
   const [haveTail, haveHead] = await Promise.all([
-    stemCache.hasWindow(outTrack.id, 'tail'),
-    stemCache.hasWindow(inTrack.id, 'head'),
+    stemCache.hasWindow(outId, 'tail'),
+    stemCache.hasWindow(inId, 'head'),
   ]);
   if (!haveTail || !haveHead) return miss('source-matched separated tail or head stems are missing');
   const timeoutMs = Math.min(config.analyzer.renderTimeoutMs, windowMs);
@@ -229,7 +254,7 @@ export async function maybeRenderBlend(
 
   const result = await analyzer.renderTransition({
     out: {
-      stems_dir: stemCache.dirFor(outTrack.id),
+      stems_dir: stemCache.dirFor(outId),
       // Advisory only: the worker aligns the tail window from the stems' own
       // tail-meta.json, and treats stems without that sidecar as a cache miss.
       duration_s: out.durationSec,
@@ -244,13 +269,13 @@ export async function maybeRenderBlend(
       lufs: out.loudnessLufs ?? null,
     },
     in: {
-      stems_dir: stemCache.dirFor(inTrack.id),
+      stems_dir: stemCache.dirFor(inId),
       bars: inn.bars,
       gain_db: inGainDb,
       lufs: inn.loudnessLufs ?? null,
     },
     out_dir: transitionsDir(),
-    clip_name: `${path.basename(String(outTrack.id))}-${path.basename(String(inTrack.id))}.wav`,
+    clip_name: `${path.basename(String(outId))}-${path.basename(String(inId))}.wav`,
     target_lufs: s?.loudness?.targetLufs ?? -14,
   }, { timeoutMs });
   if (!result) return miss('the analyzer could not find a usable window in the cached stems');

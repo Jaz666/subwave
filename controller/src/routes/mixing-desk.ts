@@ -1,3 +1,4 @@
+import { claimStemCacheGate } from '../music/stem-cache-gate.js';
 import { Router } from 'express';
 import { createReadStream } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
@@ -431,10 +432,16 @@ router.get('/now-playing/stem-blend-preview', requireAdmin, async (req, res) => 
       || !['drums', 'bass', 'other', 'vocals'].includes(stem)) {
     return res.status(400).json({ error: 'Choose a track pair, stem, and transition side.' });
   }
-  const file = await stemBlendPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
-  if (!file) return res.status(404).json({ error: 'The source stem is no longer available for this blend.' });
-  res.set({ 'Cache-Control': 'no-store', 'Content-Type': 'audio/flac' });
-  await pipeline(createReadStream(file), res).catch(() => { if (!res.destroyed) res.destroy(); });
+  const release = claimStemCacheGate();
+  if (!release) return res.status(503).json({ error: 'Stem cache cleanup is running.' });
+  try {
+    const file = await stemBlendPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
+    if (!file) return res.status(404).json({ error: 'The source stem is no longer available for this blend.' });
+    res.set({ 'Cache-Control': 'no-store', 'Content-Type': 'audio/flac' });
+    await pipeline(createReadStream(file), res).catch(() => { if (!res.destroyed) res.destroy(); });
+  } finally {
+    release();
+  }
 });
 
 router.get('/now-playing/stem-blend-preview-peaks', requireAdmin, async (req, res) => {
@@ -446,15 +453,21 @@ router.get('/now-playing/stem-blend-preview-peaks', requireAdmin, async (req, re
       || !['drums', 'bass', 'other', 'vocals'].includes(stem)) {
     return res.status(400).json({ error: 'Choose a track pair, stem, and transition side.' });
   }
-  const file = await stemBlendPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
-  if (!file) return res.status(404).json({ error: 'The source stem is no longer available for this blend.' });
-  const controller = new AbortController();
-  res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+  const release = claimStemCacheGate();
+  if (!release) return res.status(503).json({ error: 'Stem cache cleanup is running.' });
   try {
-    const peaks = await loadStemPreviewPeaks(file, controller.signal);
-    if (!controller.signal.aborted) res.set('Cache-Control', 'no-store').json(peaks);
-  } catch {
-    if (!controller.signal.aborted) res.status(503).json({ error: 'Could not prepare the blend stem waveform.' });
+    const file = await stemBlendPreviewFile(outgoingId, incomingId, role, stem as PreviewStem);
+    if (!file) return res.status(404).json({ error: 'The source stem is no longer available for this blend.' });
+    const controller = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    try {
+      const peaks = await loadStemPreviewPeaks(file, controller.signal);
+      if (!controller.signal.aborted) res.set('Cache-Control', 'no-store').json(peaks);
+    } catch {
+      if (!controller.signal.aborted) res.status(503).json({ error: 'Could not prepare the blend stem waveform.' });
+    }
+  } finally {
+    release();
   }
 });
 

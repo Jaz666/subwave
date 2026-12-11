@@ -817,6 +817,7 @@ export const transitionsPatchSchema = settingsBlockOf({
   stemsEnabled: settingsBoolLike(),
   stemsStyle: settingsStrictOneOf(['legacy', 'new-style'] as const, 'transitions.stemsStyle must be legacy or new-style'),
   newStyleStemBlends: settingsBoolLike(),
+  cacheNewStyleStems: settingsStrictOneOf([true, false], 'transitions.cacheNewStyleStems must be true or false'),
   // Accept the old setting for compatibility with older clients.
   pairDrain: settingsBoolLike(),
   stemBlends: settingsBoolLike(),

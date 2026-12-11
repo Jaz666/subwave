@@ -1,12 +1,14 @@
+import { claimStemCacheGate } from './stem-cache-gate.js';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { beatGridSourceSchema } from '../schemas/beat-grid.js';
 import { requestStemBeatsWindow, type StemBeatsWindowRequest } from './analyzer.js';
 import * as stemCache from './stem-cache.js';
-import { STEM_NAMES } from './stem-cache.js';
 import type { planStemBeatsPair } from './stem-beats-pair.js';
-import { cachedStemBeatsCues } from './whole-beat-grid.js';
+import { pickWindowCacheEnabled, pickWindowFiles, pickWindowRootIdentity, retainPickWindows,
+  windowCacheDigest, type WindowCacheKey } from './pick-window-cache.js';
+import { cachedStemBeatsCues, cachedWholeBeatGridEvidence } from './whole-beat-grid.js';
 
 type PairPlan = Extract<ReturnType<typeof planStemBeatsPair>, { outcome: 'ready' }>;
 const WindowEvidence = z.object({
@@ -59,7 +61,7 @@ async function sweepExpired(root: string): Promise<void> {
   }
 }
 
-export type PairedStemWindow = Omit<StemBeatsWindowRequest, 'destination' | 'side'> & { trackId: string };
+export type PairedStemWindow = Omit<StemBeatsWindowRequest, 'destination' | 'side'> & { trackId: string; revision?: string | null };
 
 type ExtractedWindows = { outgoing: StemBeatsWindowEvidence; incoming: StemBeatsWindowEvidence };
 export type StemPreparationTiming = { sourceMs: number | null; extractionMs: number | null; renderMs: number };
@@ -94,7 +96,7 @@ export async function withStemBeatsWindows<T>(
     },
   }, deadlineMs, () => options.stillCurrent?.() !== false
     && cachedStemBeatsCues(outgoing.trackId)?.revision === outgoing.revision
-    && cachedStemBeatsCues(incoming.trackId)?.revision === incoming.revision, use, options);
+    && cachedStemBeatsCues(incoming.trackId)?.revision === incoming.revision, use, { ...options, cacheFeature: 'stem-beats' });
 }
 
 export async function withVerifiedStemWindows<T>(
@@ -102,16 +104,21 @@ export async function withVerifiedStemWindows<T>(
   deadlineMs: number,
   stillCurrent: () => boolean,
   use: UseWindows<T>,
-  options: { retainOnSuccess?: boolean } = {},
+  options: { retainOnSuccess?: boolean; cacheFeature?: WindowCacheKey['feature'] } = {},
 ): Promise<T> {
   const evidenceCurrent = () => Date.now() < deadlineMs && stillCurrent();
   if (extracting) throw new Error('A stem window extraction is already running.');
+  const release = claimStemCacheGate();
+  if (!release) throw new Error('Stem cache cleanup is running.');
   extracting = true;
   let directory: string | undefined;
   let retained = false;
   try {
     const rootStatus = await stemCache.stemsRootStatus({ prepare: true });
     if (!rootStatus.online) throw new Error(rootStatus.message ?? 'The stems folder is unavailable.');
+    const cacheIdentity = options.cacheFeature && pickWindowCacheEnabled()
+      ? await pickWindowRootIdentity().catch(() => null) : null;
+    const cacheWrites: { key: WindowCacheKey; directory: string; model: string }[] = [];
     const parent = path.join(stemCache.stemsRoot(), 'stembeats', 'pick-time');
     await ensureRealPath(parent);
     await chmod(parent, 0o777).catch(() => {});
@@ -129,9 +136,15 @@ export async function withVerifiedStemWindows<T>(
 
     const run = async (role: PairedStemWindow, side: 'head' | 'tail', destination: string) => {
       if (!evidenceCurrent()) throw new Error('The stem extraction plan is stale or out of time.');
+      const key = cacheIdentity && options.cacheFeature && role.revision && pickWindowCacheEnabled() ? {
+        feature: options.cacheFeature, trackId: role.trackId, revision: role.revision,
+        sha256: role.source.sha256, bytes: role.source.bytes, side,
+        startSample: role.startSample, endSample: role.endSample, edgeSamples: role.originalEdgeSamples ?? 0,
+      } : null;
       const request = {
         side, destination, source: role.source, startSample: role.startSample, endSample: role.endSample,
         originalEdgeSamples: role.originalEdgeSamples,
+        ...(key ? { cacheKey: windowCacheDigest(key) } : {}),
       };
       const answer = await requestStemBeatsWindow(role.trackId, request, deadlineMs);
       const parsed = WindowEvidence.safeParse(answer?.data?.stem_beats_window);
@@ -144,9 +157,10 @@ export async function withVerifiedStemWindows<T>(
         || evidence.source.bytes !== role.source.bytes || evidence.source.complete !== true) {
         throw new Error('Extracted Stem Beats audio did not match its planned recording or window.');
       }
-      const files = await Promise.all(STEM_NAMES.map(name => stat(path.join(request.destination, `${request.side}-${name}.flac`))));
+      const files = await Promise.all(pickWindowFiles(side, role.originalEdgeSamples ?? 0).map(name => stat(path.join(destination, name))));
       if (files.some(file => !file.isFile() || file.size === 0)) throw new Error('A Stem Beats stem file is incomplete.');
       await writeFile(path.join(request.destination, `${request.side}-stem-beats.json`), JSON.stringify(evidence), { flag: 'wx' });
+      if (key) cacheWrites.push({ key, directory: destination, model: evidence.model });
       return { ...evidence, directory: request.destination };
     };
 
@@ -163,8 +177,15 @@ export async function withVerifiedStemWindows<T>(
       if (!evidenceCurrent()) throw new Error('The stem extraction plan changed or expired before arming.');
       if (markerWritten) {
         const previewDirectory = directory;
+        const publish = cacheIdentity && cacheWrites.length
+          ? retainPickWindows(cacheWrites, cacheIdentity, () => cacheWrites.every(({ key }) => {
+            const current = cachedWholeBeatGridEvidence(key.trackId);
+            return current?.revision === key.revision && current.grid.source.sha256 === key.sha256
+              && current.grid.source.bytes === key.bytes;
+          })).catch(() => {})
+          : Promise.resolve();
         const timer = setTimeout(() => {
-          void rm(previewDirectory, { recursive: true, force: true }).catch(() => {});
+          void publish.then(() => rm(previewDirectory, { recursive: true, force: true })).catch(() => {});
         }, STEM_BEATS_PREVIEW_RETENTION_MS);
         timer.unref();
         retained = true;
@@ -179,6 +200,7 @@ export async function withVerifiedStemWindows<T>(
       }
     } finally {
       extracting = false;
+      release();
     }
   }
 }

@@ -3,6 +3,7 @@
 // Python venv running scripts/analyze_worker.py over stdio. Neither available
 // → isAvailable() is false and every analysis column stays NULL.
 
+import { stemCacheGatePath } from './stem-cache-gate.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, mkdirSync, createWriteStream, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -480,6 +481,7 @@ export interface AnalyzeRequestOpts {
   // Stem-cache target dir on the shared volume; implies the Demucs separation
   // even without `vocal`.
   stems_dir?: string;
+  stem_cache_gate?: string;
   // Write stems only if the stems root (the parent of stems_dir) carries the
   // `.subwave-stems` marker (music/stem-cache.ts). Lets an analyzer on another
   // machine refuse to write into its own unmounted share; an older backend
@@ -1067,6 +1069,7 @@ export interface RenderTransitionPayload {
   out_dir: string;
   clip_name: string;
   target_lufs?: number | null;
+  stem_cache_gate?: string;
 }
 
 export interface RenderTransitionResult {
@@ -1093,6 +1096,7 @@ export async function renderTransition(
   payload: RenderTransitionPayload,
   opts: { timeoutMs?: number } = {},
 ): Promise<RenderTransitionResult | null> {
+  payload = { ...payload, stem_cache_gate: stemCacheGatePath };
   const timeoutMs = opts.timeoutMs ?? config.analyzer.renderTimeoutMs;
   const backend = await resolveBackend();
   if (!backend) return null;
@@ -1168,10 +1172,10 @@ function localRenderTransition(payload: RenderTransitionPayload, timeoutMs: numb
 // row size, no library open) sends nothing, and the worker falls back to what
 // it can prove.
 // One place, keyed on the song id, so no request path can leave it out.
-function withStemSource<T extends { stems_dir?: string }>(songId: string, opts: T): T & { source_size?: number } {
+function withStemSource<T extends { stems_dir?: string }>(songId: string, opts: T): T & { source_size?: number; stem_cache_gate?: string } {
   if (!opts.stems_dir) return opts;
   const size = getDb() ? trackFileSize(songId) : null;
-  return size != null ? { ...opts, source_size: size } : opts;
+  return { ...opts, ...(size != null ? { source_size: size } : {}), stem_cache_gate: stemCacheGatePath };
 }
 
 export async function analyze(songId: string, opts: AnalyzeRequestOpts = {}): Promise<AnalysisResult> {
@@ -1563,11 +1567,12 @@ export interface StemBeatsWindowRequest {
   source: BeatGridSource;
   destination: string;
   originalEdgeSamples?: number;
+  cacheKey?: string;
 }
 
 export async function requestStemBeatsWindow(songId: string, window: StemBeatsWindowRequest, deadlineMs: number) {
   const result = await rawFacetRequest({
-    url: subsonic.getRawStreamUrl(songId), facets: ['stem_beats_window'], stem_beats_window: window,
+    url: subsonic.getRawStreamUrl(songId), facets: ['stem_beats_window'], stem_beats_window: window, stem_cache_gate: stemCacheGatePath,
   }, { deadlineMs });
   return result.facets?.stem_beats_window;
 }

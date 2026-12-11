@@ -2,6 +2,7 @@
 // lack them, resumably. Shared by the `npm run tag` phase and `npm run analyze`.
 // The DSP lives in music/analyzer.ts; with no backend this is a clean no-op.
 
+import { claimStemCacheGate } from './stem-cache-gate.js';
 import { readFile, rm } from 'node:fs/promises';
 import * as db from './library-db.js';
 import * as analyzer from './analyzer.js';
@@ -330,6 +331,16 @@ function hasMeasuredTail(t: { outro?: unknown; tailSilenceMs?: number | null } |
 }
 
 export async function runAnalysisPass(opts: AnalyzeOptions = {}): Promise<AnalyzeStats> {
+  const release = claimStemCacheGate();
+  if (!release) throw new Error('Stem cache cleanup is running. Retry analysis after it finishes.');
+  try {
+    return await runAnalysisPassWithGate(opts);
+  } finally {
+    release();
+  }
+}
+
+async function runAnalysisPassWithGate(opts: AnalyzeOptions): Promise<AnalyzeStats> {
   if (opts.plan) return runAnalysisPassOnce(opts);
   // The whole-file facets ride a regular run only when the operator opted in,
   // as facet plans (same quiet gate, same failure rules). The regular pass

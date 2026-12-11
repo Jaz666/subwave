@@ -78,7 +78,7 @@ station. Jaz runs container rebuilds unless explicitly authorizing otherwise.
    preview/preparation routes are not a dependency of New Style. Do not
    recreate retired V1 pages or use old cache files as current evidence.
 
-## Current branch inventory
+## Initial branch inventory at plan start — 2026-12-07
 
 During this pass, the Regular Stem Blend render request was also placed under
 the shared `pick-time-stems` analyzer-slot claim, so it cannot overlap a whole-
@@ -356,131 +356,131 @@ The reimplementation is complete when:
 6. Real pair tests confirm audio/timing behavior and the station owner confirms
    the result before deployment.
 
-## Progress on `codex/new-stems-on-2496`
+## Status as of 2026-12-10
 
-The first implementation pass is in the working tree and has not been
-committed, pushed, or deployed.
+### Complete in the current implementation worktree
 
-- Added the Stems master switch and Legacy/New Style selector with Legacy-safe
-  defaults, settings schema support, and backend mode gates. Existing Legacy
-  settings remain in the Legacy view; New Style currently exposes Stem Beats.
-- Reused the #2496 whole-grid backfill job for cue preparation. Current grids
-  are refit and cues are stored by grid revision; queued tracks can prepare
-  against existing grids. Selected-track preparation, job status, cancel, and
-  cue counters use the same job API.
-- Added a Stems page and cue browser with Album/Artist/Track search, role
-  filters (including No Cues), opt-in unscanned tracks, multi-select scan,
-  queue actions, status icons, and current job controls.
-- Added Library navigation and connected the existing Beat Grid job readout
-  to cue-preparation progress. No duplicate grid scan or refresh controls were
-  added.
-- Added an admin-only waveform-peaks endpoint limited to tracks in the current
-  desk history or queue, plus live and upcoming waveform cards. The desk labels
-  a stem transition only when queue state confirms it is armed. Upcoming audio
-  peaks are fetched only near the transition to limit background decoding.
-- Added a timeline under the live waveform with audible spoken-segment markers
-  from the listener session feed, jingle/bed markers from the mixer state files,
-  a listener-buffer-adjusted playhead, and a transition marker that distinguishes
-  the queued fade-start forecast from an incoming track already audible to the
-  buffered listener. The two track lanes share a time scale based on the queue's
-  playable durations and incoming start estimate.
-  The marker endpoint only serves tracks still present in desk history or queue.
-- Successful Stem Beats render workspaces now live in
-  `<stemsRoot>/stembeats/pick-time`, retain only the latest preview for up to
-  30 minutes, and are swept on later extraction after expiry. Queue metadata
-  carries the exact source/window evidence. Admin audio and waveform endpoints
-  validate the active queue pair, evidence, workspace path and expiry before
-  serving; a cancelled incoming row no longer authorizes its predecessor's
-  preview. The expiry marker survives controller restarts, and the Desk's
-  collapsed preview panel loads the eight stem lanes on demand.
-- The full Mixing Desk restoration is still incomplete. Speech/jingle/bed
-  markers, a current-track timeline and per-stem preview lanes are now present.
-  The timeline now reads the armed pair's exact clip duration, seam lead and
-  outgoing/incoming cue offsets from an admin-only queue projection; it shows
-  the rendered clip and when the incoming source resumes. Legacy Stem Blend
-  preview lanes are not restored.
-- Controller and web TypeScript checks passed. No runtime tests or station
-  rebuilds have been run.
-- Rebased the New Style feature commits onto `a9d61fd34`. Conflict resolution
-  preserves PR #2496's compact indexed grid columns, `final0` analyzer support,
-  and orphan-row cleanup migration. Candidate reads now include the compact
-  grid blob/version/source fields required by that schema.
-- Added `pick-time-stems` slot ownership around the complete Stem Beats
-  extraction/render sequence. Cue preparation retries while the analyzer slot
-  is owned by pick time, so contention does not become a false cue failure.
-- Corrected cue-preparation conflict reporting so library scans distinguish a
-  waiting pick-time grid upgrade, active pick-time stem separation, and other
-  analyzer work. The library retry policy already recognizes these reasons,
-  so slot contention remains a wait instead of incrementing failures.
-- Regular Stem Blend now reads renderer alignment markers from current
-  whole-track grids, keeps its 3% tempo gate using local beat intervals near
-  both transition edges, and logs a specific reason when an enabled attempt
-  falls back. The existing natural outro cue, source-matched stem cache, shared
-  analyzer slot, and render deadline remain required.
-- Library Tagging and the Stems page both poll `/library/beat-grids`, including
-  the same backfill and selected-track job status/actions. Fixed the run
-  counter so a cue failure does not count a track twice after its grid succeeds;
-  a cue wait interrupted by cancellation is left unfinished rather than marked
-  failed.
-- Enforced the requested one-way whole-track grid opt-in in the shared settings
-  update boundary and hid the Legacy choice after activation. Direct Beat Grid
-  setting attempts to turn it off now return a conflict response.
+- New Style settings/mode gates, shared whole-grid cue preparation, Stems page,
+  Library Tagging integration, queue fallback order, and the restored Mixing
+  Desk are implemented. Legacy mode remains separately gated.
+- Stem Beats and New Style Stem Blend both use source-verified pick-time
+  windows. Stem Beats uses the full transition recipe. Legacy Stem Blend now
+  waits for sustained incoming drums and publishes its real timing to the
+  Mixing Desk.
+- Pick-time cache support for both Stem Beats and New Style Stem Blend is
+  implemented: optional setting, source/grid/window/model identity, verified
+  hit and miss paths, shared journal/accounting, and retention only when there
+  is measured budget headroom. The operator confirmed the first New Style stem
+  window was cached.
+- Cache-full behavior is implemented as no automatic eviction to make room;
+  the current mix can use its temporary extraction and the entry is discarded
+  when it cannot be retained. The existing orphan-stem cleanup remains
+  controlled by its own user setting.
+- Explicit style-scoped cleanup is implemented with dry-run estimates and
+  apply-time revalidation. It supports rarely played tracks, all data for the
+  active style, and stale New Style windows. Legacy cleanup requires explicit
+  acknowledgement and confirmation. Cleanup and publication check the
+  `.env`-configured Stems root and mounted filesystem identity.
+- The user has auditioned multiple Legacy Stem Blend pairings and reported
+  improved results. New Style Stem Beats has also received positive on-air
+  feedback after restoring the full recipe and correcting Mixer timing.
 
-## Immediate next actions
+### Remaining before calling the work verified and ready for rollout
 
-1. Confirm preview ownership through queue cancellation and controller
-   restart; review the rendered timeline on an available browser. Static
-   authorization checks are in place; station restart/cancellation and browser
-   review still need runtime confirmation.
-2. Verify Regular Stem Blend admission and fallback behavior with representative
-   whole grids and cached windows, including contention and deadline expiry.
-   The New Style setting is exposed; current-grid blends have rendered and
-   aired, with one recent pair confirmed sounding good.
-3. Finish Library Tagging integration and verify that selection scans, full
-   Beat Grid runs, pause/cancel, and cue progress all report the same shared
-   job state.
+- The cache implementation is currently **uncommitted** in the PR worktree at
+  `/home/codex-worker/.codex/worktrees/new-style-stems-pr/subwave`; it is not
+  yet part of PR #12's pushed head. Review and commit it before treating the
+  PR as current. The separate station checkout is on
+  `test-station/rebuilt-20261207` and has its own dirty changes; do not reset or
+  stage that checkout as part of this work.
+- Run the repository checks and cache-specific cases from
+  [the cache implementation plan](2026-12-10-stem-cache-implementation-plan.md):
+  cold miss, warm hit, one-side hit, identity mismatches, partial entries,
+  budget full, cleanup confirmation and stale dry run, active writers, and
+  configured-root/mount changes. Use a disposable stems root for destructive
+  cleanup checks.
+- On the station, verify retention disabled, cold-cache and warm-cache
+  transitions for both New Style features. Confirm a cache hit avoids a new
+  separation, survives controller restart, and remains separate from the
+  short-lived Mixing Desk preview. Exercise explicit cleanup and verify the
+  existing orphan cleanup still follows its setting. A live extraction has
+  used 1238 MiB of VRAM, and the operator confirmed the first New Style window
+  was cached; cold/warm behavior for both features, restart survival, and
+  cleanup still need verification.
+- Investigate the micro-stutter or volume dip at the start of transitions.
+  Liquidsoap's recent checks on three Stem Beats outgoing-track → lead-clip
+  seams report the two ~0.4-second sides within 0.2–0.6 dB on average, with no
+  clip-seam alignment warning. That argues against a large average-level
+  mismatch but does not rule out a brief sample/frame discontinuity. Capture
+  the exact affected airing and inspect the X → lead boundary separately from
+  the later lead → entry and entry → Y seams; compare the aired capture with
+  the rendered lead and mixer timing before changing the transition. The
+  operator also sees the waveform look slightly out of sync when the oddity
+  occurs and will watch for the next instance. Capture the pair, time, and Desk
+  waveform view (including whether it is the track deck or stem lanes): these
+  are source-detail waveforms, not live output meters, so compare their display
+  timing with the mixer markers and listener-buffer offset before attributing
+  the visual offset to the audio seam.
+- Investigate missing head/tail cue points, starting with the current outgoing
+  track Language — Hammer & Bennett. Before the Navidrome genre repair, its
+  station row had `genres: ["0"]`; the operator has since confirmed Trance is
+  present across the collection in Navidrome. The 2026-12-10 Subwave reconcile
+  completed a full walk (74,721 tracks, zero pruned) and updated Language's
+  genre to Trance. That walk marked 420 files as changed since measurement
+  (one by size, 419 by Navidrome change time) and cleared their audio analysis,
+  including Language's BPM and saved grid. After the track was rescanned, its
+  current row again has a ready 129.2 BPM grid and a cue result: one opening
+  cue at 59.1s and two outgoing cues at 546.5s and 561.2s, both with phrase end
+  at 576.0s. The earlier airing logs showed Stem Beats falling back for
+  Discohopping → Language and Language → Run Away because at least one track
+  in each pair lacked prepared cues; they did not identify which track. This
+  case now has both head and tail cues, so it does not demonstrate a detector
+  or validation failure on Language's steady outro. Keep the broader question
+  open: compare other cue-ineligible tracks with their genre metadata, current
+  analysis/grid state and cue-preparation result before changing detection.
+- Compare these three Short Exchanges heard on 2026-12-10 before changing the
+  treatment or its eligibility:
+  - Song of Life (extended version) → Descend sounded abrupt. It used
+    `short-exchange`, outgoing brightness attenuation, gains 0/−3.5 dB, and a
+    0.877% symmetric tempo gap.
+  - Descend → Guilt Is a Useless Emotion (DJ Dan Mixshow) sounded natural. It
+    used the same `short-exchange` envelope, no brightness attenuation, gains
+    −3.5/−4.8 dB, and a larger 5.568% symmetric tempo gap.
+  - Guilt Is a Useless Emotion (DJ Dan Mixshow) → Discohopping (Klubbheads Euro
+    mix) also sounded good. It used `short-exchange` with no brightness
+    attenuation, gains −4.8/0 dB, and a 0.273% symmetric tempo gap.
+  Both use the four-beat bass/other exchange. The larger tempo gap on the
+  second pairing, and the low gap on the third, show that tempo gap alone does
+  not explain the difference. The only treatment difference common to the two
+  good examples is that brightness attenuation was off; this is a lead, not
+  proof. The gain gaps (3.5 dB abrupt, 1.3 dB and 4.8 dB good) also do not yet
+  give a simple rule. Cue placement and musical content remain to compare.
+  The planner currently chooses recipes from a hashed queue-occurrence slot,
+  with only the incompatible-key Bass Swap fallback based on pair evidence;
+  brightness is also tied to the slot. The operator's direction is that
+  brightness and similar audible variations must have a pair-specific musical
+  reason, not be selected just to vary every nth transition. Compare the same
+  pair with brightness on and off while holding cues, timing, tempo and gains
+  constant. Use that and the three aired examples to define pair evidence for
+  when the treatment helps; then confirm the rule on air.
+- Complete whole-grid audio acceptance: test split-tempo pairs in both
+  directions near 120/134 BPM, confirm the live tempo ceiling, compare the
+  eight-bar outgoing ramp with the sixteen-bar incoming return, listen across
+  the supported Stem Beats styles, and check Stem Beats → independent Stem
+  Blend → normal-transition fallback with source changes, expiry and
+  cancellation.
+- Continue monitoring the narrow continuous-vocal-overlap veto for false
+  positives. Legacy behavior with whole-grid mode disabled still needs an
+  explicit end-to-end acceptance pass.
 
-## Deferred follow-up
+### Deferred product work
 
 - Explore allowing users to add genres to the Stem Beats admission list.
-- Revisit how many pick-time analyzer jobs may run concurrently. Keep the
-  current single-job slot and pick-time grid priority until station evidence
-  supports changing the limit; evaluate analyzer capacity and transition
-  deadlines before proposing a different policy.
-- Add an operator option to retain successful pick-time stem extractions for
-  both Stem Beats and New Style Stem Blends as reusable cache entries instead
-  of keeping them only in the short-lived preview workspace. A track may need
-  separate cached windows for each feature; do not treat its Legacy per-track
-  head/tail stems or a different pick-time window as interchangeable. Reuse an
-  entry only when source identity, grid revision, window bounds, role and
-  extraction model match. Preserve source verification and keep partial, stale
-  or failed extractions out of the reusable cache.
-- Define what the retention option does when the configured stem-cache budget
-  is full. Do not automatically evict existing stems to make room: use the
-  extracted windows for the current transition and preview, then discard them
-  if they cannot be retained. Present explicit, user-triggered cleanup choices
-  with estimated space to free, such as removing stems for rarely played
-  tracks or stale source/grid windows. Keep the existing orphan-stem cleanup
-  running according to its user setting; this no-write-on-full rule does not
-  disable that cleanup. Add a style-data cleanup action that targets Legacy
-  per-track stems when Legacy is active, or New Style pick-time entries when
-  New Style is active. Route removals through the existing stem-cache journal,
-  accounting and cleanup paths, and protect active render inputs and previews.
-  Do not require a library-wide re-separation to enable this option.
-- For the Legacy branch of the style-data cleanup action, first show a dry-run
-  count and byte total, then require an explicit irreversible-action warning
-  and multiple confirmations. Refuse removal while cache writes or stem
-  analysis are active, verify the configured cache root is online, and restrict
-  deletion to recognized Legacy per-track cache entries inside that root. The
-  Stems mount can be changed through `.env`: record the resolved root and mount
-  identity for the dry run, then re-resolve and verify it before confirmation
-  and deletion. Abort and require a fresh dry run if the configured path or
-  mounted filesystem changed. Apply the same root-identity check before
-  publishing retained pick-time entries, so a mount change cannot redirect
-  cache writes or cleanup to an unintended directory. Preserve Beat This
-  grids/cues, New Style pick-time previews or cache entries, rendered
-  transitions and feature-owned directories such as `stembeats` and
-  `stemblends`.
+- Revisit analyzer concurrency only after station evidence; keep the current
+  single pick-time slot and grid priority until then.
+- Vocal phrase spacing, instrumental prominence exchange, expanded EQ
+  treatments, and wider Regular Stem Blend tempo gates remain experiments,
+  not accepted behavior.
 
 ### Remaining work carried over from the 25 November tempo/EQ plan
 
@@ -533,5 +533,7 @@ source hashes, and preserved audition/stem artifacts are documented in the
 [investigation record](../investigations/2026-12-08-stembeats-odd-transitions.md).
 The captured evidence does not yet identify a cause.
 
-Keep this plan and all work local until the user asks for a PR update or
-station deployment.
+This document tracks implementation and acceptance status. The status above
+is authoritative over the initial inventory and historical investigation
+notes. PR changes still require review and commit; station deployment remains
+separate and requires the user's instruction.

@@ -326,6 +326,7 @@ export interface LoudnessForm {
 export interface TransitionsForm {
   stemsEnabled: boolean;
   stemsStyle: 'legacy' | 'new-style';
+  cacheNewStyleStems: boolean;
   newStyleStemBlends: boolean;
   newStyleStemBeats: boolean;
   stemBlends: boolean;  // pre-rendered Legacy stem-blend seams (uses the stem cache)
@@ -495,6 +496,7 @@ export interface SettingsData {
     transitions?: {
       stemsEnabled?: boolean;
       stemsStyle?: 'legacy' | 'new-style';
+      cacheNewStyleStems?: boolean;
       newStyleStemBlends?: boolean;
       newStyleStemBeats?: boolean;
       stemBlends?: boolean;

@@ -67,6 +67,7 @@
 //   to an operator's confirm. It still releases what came back, and it stamps
 //   each quarantine's name like the manual one.
 
+import { claimStemCacheGate } from './stem-cache-gate.js';
 import { readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { mapPool } from '../util/async-pool.js';
@@ -286,11 +287,14 @@ export async function runOrphanPurge(opts: {
   if (confirmedPassRunning) {
     return { ...emptyReport(false), refused: true, reason: 'another purge pass is running' };
   }
+  const release = claimStemCacheGate();
+  if (!release) return { ...emptyReport(false), refused: true, reason: 'explicit cache cleanup is running' };
   confirmedPassRunning = true;
   try {
     return await purgePass(opts);
   } finally {
     confirmedPassRunning = false;
+    release();
   }
 }
 

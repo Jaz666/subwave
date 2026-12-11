@@ -25,6 +25,7 @@ import { cn } from '../../lib/cn';
 import { fieldAria } from '../../lib/form';
 import ArchivesPanel from './ArchivesPanel';
 import BackupPanel from './BackupPanel';
+import StemCacheCleanupPanel from './StemCacheCleanupPanel';
 import OrphanStemsPanel from './OrphanStemsPanel';
 import {
   SETTINGS_AAC_BITRATES,
@@ -157,6 +158,7 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
   // a read that reflects it (see the hydration effect).
   const [pendingSwapRead, setPendingSwapRead] = useState<PendingCommittedRead | null>(null);
   const [pendingRestart, setPendingRestart] = useState(false);
+  const [confirmNewStyleCache, setConfirmNewStyleCache] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const [activeSection, setActiveSection] = useState<SectionId>('station');
@@ -838,6 +840,23 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
                     </div>
                   )}
 
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
+                    <div className="field">
+                      <Label>Cache New Style Stems</Label>
+                      <Seg
+                        options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                        value={form.transitions.cacheNewStyleStems ? 'on' : 'off'}
+                        onChange={id => {
+                          if (id === 'on' && !form.transitions.cacheNewStyleStems) setConfirmNewStyleCache(true);
+                          if (id === 'off') setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, cacheNewStyleStems: false },
+                          } : f);
+                        }}
+                      />
+                    </div>
+                  )}
+
                   {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'legacy' && <>
                   <div className="field">
                     <Label>Stem cache</Label>
@@ -1009,6 +1028,11 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
               </Card>
             )}
 
+            {form && <StemCacheCleanupPanel
+              key={form.transitions.stemsStyle}
+              style={form.transitions.stemsStyle}
+              savedStyle={formBaselineRef.current?.transitions.stemsStyle}
+            />}
             {form?.transitions.stemsEnabled && form.transitions.stemsStyle === 'legacy' && <OrphanStemsPanel />}
             <SaveBar
               note="Mode and stem settings apply to future picks and preparation."
@@ -2038,6 +2062,18 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
         </SectionChromeProvider>
       </div>
 
+      <V3AlertDialog
+        open={confirmNewStyleCache}
+        onOpenChange={setConfirmNewStyleCache}
+        title="Cache New Style Stems?"
+        description="New Style Stems works with the cache off. Turning it on saves extracted stems for reuse, which can speed up future transitions and uses disk space."
+        confirmLabel="Enable cache"
+        cancelLabel="Keep cache off"
+        onConfirm={() => setForm(f => f ? {
+          ...f,
+          transitions: { ...f.transitions, cacheNewStyleStems: true },
+        } : f)}
+      />
       <V3AlertDialog
         open={confirmStemBudget}
         onOpenChange={setConfirmStemBudget}

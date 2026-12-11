@@ -795,6 +795,7 @@ class AnalyzeRequest(BaseModel):
     # persists the Demucs stems it already computes as FLAC into this dir —
     # implies the separation pass even when `vocal` wasn't requested.
     stems_dir: str | None = None
+    stem_cache_gate: str | None = None
     # Write stems only when the stems root (stems_dir's parent) carries the
     # .subwave-stems marker, so an unmounted share on this machine is not
     # written to as if it were the cache.
@@ -871,6 +872,8 @@ async def analyze(req: AnalyzeRequest):
         payload["complete"] = req.complete
     if req.stems_dir is not None:
         payload["stems_dir"] = req.stems_dir
+    if req.stem_cache_gate is not None:
+        payload["stem_cache_gate"] = req.stem_cache_gate
     if req.stems_require_marker is not None:
         payload["stems_require_marker"] = req.stems_require_marker
     if req.stems_dir is not None and req.source_size is not None:
@@ -943,6 +946,7 @@ class RenderTransitionRequest(BaseModel):
     out_dir: str
     clip_name: str | None = None
     target_lufs: float | None = None
+    stem_cache_gate: str | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -963,6 +967,8 @@ async def render_transition(req: RenderTransitionRequest):
         payload["clip_name"] = req.clip_name
     if req.target_lufs is not None:
         payload["target_lufs"] = req.target_lufs
+    if req.stem_cache_gate is not None:
+        payload["stem_cache_gate"] = req.stem_cache_gate
     msg = await analyzer_pool.request(payload)
     if not msg.get("ok"):
         # A clean miss (stems absent, degenerate grids) is an expected

@@ -240,11 +240,17 @@ test('Broadcast & mixer and Stems split transitions at the leaf: each page sees 
   assert.equal(ownsErrorPath(broadcast, 'audio.stemCacheGb'), false);
 });
 
+test('New Style stem retention is off by default and saves from the Stems page', () => {
+  assert.equal(settingsForm({}).transitions.cacheNewStyleStems, false);
+  const form = settingsForm({ transitions: { cacheNewStyleStems: true } });
+  assert.equal(stemsSavePayload(form).patch.transitions.cacheNewStyleStems, true);
+});
+
 test('the Stems save and the Broadcast save post disjoint fields, so neither commits the other page\'s edit', () => {
   const form = settingsForm({});
   const stems = stemsSavePayload(form).patch;
   const danger = dangerSavePayload(form).patch;
-  assert.deepEqual(Object.keys(stems.transitions).sort(), ['newStyleStemBeats', 'newStyleStemBlends', 'pickTimeStems', 'stemBlends', 'stemsEnabled', 'stemsStyle']);
+  assert.deepEqual(Object.keys(stems.transitions).sort(), ['cacheNewStyleStems', 'newStyleStemBeats', 'newStyleStemBlends', 'pickTimeStems', 'stemBlends', 'stemsEnabled', 'stemsStyle']);
   assert.deepEqual(Object.keys(stems.audio).sort(), ['stemCache', 'stemCacheGb']);
   assert.deepEqual(Object.keys(danger.transitions).sort(), ['effects', 'equalPowerCrossfade', 'fadeAudibleEnd', 'fadeAudibleEndDb', 'tailFromCurve']);
   assert.equal('audio' in danger, false);

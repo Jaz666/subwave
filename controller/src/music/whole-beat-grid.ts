@@ -85,10 +85,15 @@ function savedGridFor(row: TrackSnapshot | undefined): WholeTrackBeatGrid | null
 
 // Candidate only. The mixer compares its raw download to source before use.
 export function cachedWholeBeatGrid(trackId: string | null | undefined): WholeTrackBeatGrid | null {
+  return cachedWholeBeatGridEvidence(trackId)?.grid ?? null;
+}
+
+export function cachedWholeBeatGridEvidence(trackId: string | null | undefined) {
   if (!wholeBeatGridEnabled() || !trackId || !getDb()) return null;
   try {
-    const grid = savedGridFor(snapshot(trackId));
-    return grid?.status === 'ready' ? grid : null;
+    const row = snapshot(trackId);
+    const grid = savedGridFor(row);
+    return grid?.status === 'ready' ? { grid, revision: row?.revision ?? null } : null;
   } catch {
     return null;
   }
