@@ -104,6 +104,7 @@ export interface MixDrop {
 // source added.
 export interface QueueItem {
   track: Track;
+  requestId?: string | null;
   // The row's own id (S2 queue editing): what an edit addresses, since a track
   // id is not unique in the queue (a block may carry one track twice), and what
   // the queue revision hashes (queue-edit-policy.ts). Stamped by push();
@@ -111,6 +112,7 @@ export interface QueueItem {
   // read (queue.qidOf). Persisted with the row.
   qid?: string;
   requestedBy?: string | null;
+  dedication?: { target: string; locale: 'en-US' | 'en-IN' | 'hi-IN' } | null;
   // This item was queued by the OPERATOR, not by a listener. It exists because
   // `requestedBy` cannot answer that question: the studio queue pushes
   // `requestedBy: 'studio'` precisely so it inherits the four exemptions that
@@ -271,6 +273,14 @@ export interface QueueItem {
   // is the moment playback begins at cueInSec.
   cueInSec?: number;
   cueOutSec?: number;
+  // A streamed grid exit reserves the earlier cue until the mixer reports
+  // whether it applied the proposal or used this original cutoff.
+  gridExitBaselineSec?: number;
+  // A streamed grid cross (or loop) the drain proposed: the shorter exit
+  // overlap the mixer takes once its hash proof passes. The seam forecast
+  // reads it (queue/pure.ts exitOverlapSec); dropped when the mixer reports
+  // it did not apply it.
+  gridCrossSec?: number;
   // Stem-blend seam (feature: stem-blend transitions). `stemBlend` rides the
   // OUTGOING item: a rendered clip airs after it (written to next.txt right
   // behind its own URI). `stemSeam`/`stemCueInSec` ride the INCOMING item:
@@ -320,6 +330,9 @@ export interface NowPlaying {
   artist?: string | null;
   album?: string | null;
   subsonic_id?: string | null;
+  cueOutSec?: number;
+  // The grid cross the mixer verified for this track's exit (0 = none).
+  gridCrossSec?: number;
   [k: string]: unknown;
 }
 

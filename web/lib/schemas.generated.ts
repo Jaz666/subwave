@@ -56,6 +56,113 @@ export interface TokensRead {
   pairCode: { scopes: TokenScope[]; expiresAt: string; triesLeft: number } | null;
 }
 
+// ─── from controller/src/schemas/beat-grid.ts ────────────────────────────
+
+// Optional evidence attached to a measured window. Neither this metadata nor
+// agreement with librosa qualifies a track for any kind of stem transition.
+
+export const beatGridProvenanceSchema = z.object({
+  version: z.literal(1),
+  backend: z.literal('beat-this-onnx'),
+  model: z.enum(['small0', 'final0', 'custom']),
+  modelSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  preprocessingVersion: z.literal(1),
+  windowStartMs: z.number().int().nonnegative(),
+  windowEndMs: z.number().int().positive(),
+  evidence: z.object({
+    medianBpm: z.number().positive().nullable(),
+    intervalSupport: z.number().min(0).max(1).nullable(),
+    librosaBeatSupport: z.number().min(0).max(1).nullable(),
+  }),
+  source: z.object({
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    bytes: z.number().int().nonnegative(),
+    complete: z.boolean().nullable(),
+  }).optional(),
+}).refine(v => v.windowEndMs > v.windowStartMs);
+
+export type BeatGridProvenance = z.infer<typeof beatGridProvenanceSchema>;
+
+export function parseBeatGridProvenance(value: unknown): BeatGridProvenance | null {
+  const result = beatGridProvenanceSchema.safeParse(value);
+  return result.success ? result.data : null;
+}
+
+export const beatGridSourceSchema = z.object({
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  bytes: z.number().int().positive(),
+  complete: z.literal(true),
+});
+
+export type BeatGridSource = z.infer<typeof beatGridSourceSchema>;
+
+export const beatThisModelSha256 = {
+  small0: ['5cff50fb031bc4a43b036f0af4835cf60bf8d43e6ccc8a7e676ed89db53f6eaf'],
+  final0: ['6ea0954f813f58cd945bd9215c0ed39330e811baa428ede6576bc32149eca965'],
+} as const;
+export const beatThisModelSchema = z.enum(['small0', 'final0']);
+
+export const wholeTrackBeatGridSchema = z.object({
+  status: z.enum(['ready', 'sparse']),
+  version: z.literal(1),
+  backend: z.literal('beat-this-onnx'),
+  model: beatThisModelSchema,
+  modelSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  preprocessingVersion: z.literal(1),
+  durationMs: z.number().int().positive(),
+  beatsMs: z.array(z.number().int().nonnegative()),
+  downbeatsMs: z.array(z.number().int().nonnegative()),
+  source: beatGridSourceSchema,
+}).refine(grid => {
+  const beats = new Set(grid.beatsMs);
+  const ready = grid.beatsMs.length >= 4 && grid.downbeatsMs.length >= 2;
+  const pinnedHashes: readonly string[] = beatThisModelSha256[grid.model];
+  return pinnedHashes.includes(grid.modelSha256)
+    && ready === (grid.status === 'ready')
+    && [grid.beatsMs, grid.downbeatsMs].every(times =>
+      times.every((time, i) => time <= grid.durationMs && time > (times[i - 1] ?? -1)))
+    && grid.downbeatsMs.every(time => beats.has(time));
+});
+
+export type WholeTrackBeatGrid = z.infer<typeof wholeTrackBeatGridSchema>;
+
+// Admin bodies for the Beat Grids panel (routes/library/maintenance.ts). An
+// absent body reads as {}, as the hand checks these replace did; the messages
+// are those checks' own, sent verbatim.
+const BEAT_GRID_SETTING_ERROR = 'Invalid Beat grids setting.';
+const BEAT_GRID_BACKFILL_ERROR = 'Invalid beat grid backfill limit or mode.';
+
+/** PATCH /library/beat-grids: at least one of the three. */
+export const beatGridSettingsBodySchema = z.preprocess(
+  body => body ?? {},
+  z.object({
+    paused: z.boolean({ error: BEAT_GRID_SETTING_ERROR }).optional(),
+    enabled: z.boolean({ error: BEAT_GRID_SETTING_ERROR }).optional(),
+    pickTimeDevice: z.enum(['cpu', 'gpu'], { error: BEAT_GRID_SETTING_ERROR }).optional(),
+  }, { error: BEAT_GRID_SETTING_ERROR }).refine(
+    body => body.paused !== undefined || body.enabled !== undefined || body.pickTimeDevice !== undefined,
+    { error: BEAT_GRID_SETTING_ERROR },
+  ),
+);
+export type BeatGridSettingsBody = z.infer<typeof beatGridSettingsBodySchema>;
+
+/** POST /library/beat-grids/backfill: `limit` 0 means the whole library. */
+export const beatGridBackfillBodySchema = z.preprocess(
+  body => body ?? {},
+  z.object({
+    limit: z.number({ error: BEAT_GRID_BACKFILL_ERROR }).int({ error: BEAT_GRID_BACKFILL_ERROR })
+      .min(0, { error: BEAT_GRID_BACKFILL_ERROR }).default(100),
+    refresh: z.boolean({ error: BEAT_GRID_BACKFILL_ERROR }).default(false),
+  }, { error: BEAT_GRID_BACKFILL_ERROR }),
+);
+export type BeatGridBackfillBody = z.infer<typeof beatGridBackfillBodySchema>;
+
+/** PATCH /library/beat-grids/backfill. */
+export const beatGridBackfillPauseBodySchema = z.preprocess(
+  body => body ?? {},
+  z.object({ paused: z.boolean({ error: 'paused must be a boolean' }) }, { error: 'paused must be a boolean' }),
+);
+
 // ─── from controller/src/schemas/blocklist.ts ────────────────────────────
 
 // Shared never-play blocklist schema (#1300 FR 1): the rule-entry shape
@@ -3104,6 +3211,7 @@ export function reasoningEffortOffered(leg: ReasoningEffortLeg | null | undefine
 // is an alias of this.
 export const REQUEST_TEXT_MAX = 280;
 export const REQUEST_NAME_MAX = 40;
+export const DEDICATION_TARGET_MAX = 60;
 
 // Explicit null reads as absent. (Named per-module: the mirror is one flat file.)
 const requestNullToUndefined = (v: unknown) => (v == null ? undefined : v);
@@ -3132,6 +3240,17 @@ export const listenerRequestSchema = z.object({
       .default(''),
   ),
 });
+
+export const listenerDedicationSchema = z.object({
+  target: z
+    .string({ error: 'Tell me who the dedication is for.' })
+    .trim()
+    .min(1, 'Tell me who the dedication is for.')
+    .max(DEDICATION_TARGET_MAX, `Keep the dedication under ${DEDICATION_TARGET_MAX} characters.`),
+  locale: z.enum(['en-US', 'en-IN', 'hi-IN']).default('en-IN'),
+});
+
+export type ListenerDedication = z.infer<typeof listenerDedicationSchema>;
 
 // ─── from controller/src/schemas/schedule.ts ─────────────────────────────
 
@@ -4726,6 +4845,9 @@ export const localeSchema = z
 export const audioPatchSchema = settingsBlockOf({
   embeddings: settingsBoolLike(),
   vocalActivity: settingsBoolLike(),
+  beatGridBackgroundPaused: settingsBoolLike(),
+  beatGridPickTimeDevice: settingsStrictOneOf(['cpu', 'gpu'] as const, 'Pick-time device must be cpu or gpu'),
+  wholeTrackBeatGrids: settingsBoolLike(),
   stemCache: settingsBoolLike(),
   analyzeQuietOnly: settingsBoolLike(),
   // Number() with NO floor — a fractional GB budget is stored as a float today,
@@ -4923,6 +5045,62 @@ export const privacyPatchSchema = settingsBlockOf({
       }
     })
     .transform((raw) => String(raw ?? '').trim()),
+});
+
+// Alexa is a direct, station-owned integration. The merged-state check that
+// requires a Skill ID lives in settings.update(), because enabled and skillId
+// may arrive in the same patch. Protected listener streams use a temporary
+// signed URL, so listener authentication is intentionally compatible with Alexa.
+export const ALEXA_STREAM_MOUNTS = [
+  '/stream.mp3',
+  '/stream.opus',
+  '/stream.aac',
+] as const;
+export type AlexaStreamMount = typeof ALEXA_STREAM_MOUNTS[number];
+
+export const ALEXA_INTENT_POLICY_CAPABILITIES = [
+  'playback.start',
+  'request.status',
+  'track.now',
+  'track.previous',
+  'track.upcoming',
+  'queue.preview',
+  'station.status',
+  'track.recent',
+  'track.details',
+  'show.current',
+  'request.song',
+  'request.similar',
+  'request.same-artist',
+  'request.dedication',
+  'request.replace',
+  'request.cancel',
+  'request.reminder',
+] as const;
+export type AlexaIntentPolicyCapabilityId = typeof ALEXA_INTENT_POLICY_CAPABILITIES[number];
+export const ALEXA_INTENT_POLICY_DEFAULT_ALLOWED = [...ALEXA_INTENT_POLICY_CAPABILITIES] as const;
+
+const alexaIntentPolicyCapabilitySchema = z.enum(ALEXA_INTENT_POLICY_CAPABILITIES);
+export const alexaIntentPolicySchema = z.object({
+  version: z.literal(1),
+  mode: z.literal('allowlist'),
+  allowed: z.array(alexaIntentPolicyCapabilitySchema)
+    .max(ALEXA_INTENT_POLICY_CAPABILITIES.length)
+    .refine(values => new Set(values).size === values.length, 'Alexa intent policy contains duplicate capabilities.'),
+});
+
+export const alexaPatchSchema = settingsBlockOf({
+  enabled: settingsBoolLike(),
+  skillId: settingsTrimmedString(200, 'alexa.skillId must be 200 chars or fewer'),
+  streamMount: settingsStrictOneOf(
+    ALEXA_STREAM_MOUNTS,
+    `alexa.streamMount must be one of: ${ALEXA_STREAM_MOUNTS.join(', ')}`,
+  ),
+  tokenTtlHours: settingsIntLike(
+    { min: 1, max: 168 },
+    'alexa.tokenTtlHours must be an integer from 1 to 168',
+  ),
+  intentPolicy: alexaIntentPolicySchema,
 });
 
 /**
