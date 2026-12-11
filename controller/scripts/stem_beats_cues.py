@@ -280,7 +280,7 @@ def independent_rhythm_incoming(y, sr, beats, downbeats, duration):
         return []
     preferred_bpm = float(np.median([window['bpm'] for window in windows[:8]]))
     hop = 256
-    percussive = librosa.effects.percussive(y, margin=3, hop_length=hop)
+    percussive = _opening_percussive_audio(y, hop, librosa)
     onset = librosa.onset.onset_strength(y=percussive, sr=sr, hop_length=hop)
     downbeat_indices = np.searchsorted(beats, downbeats)
     exact = ((downbeat_indices < len(beats))
@@ -350,6 +350,25 @@ def independent_rhythm_incoming(y, sr, beats, downbeats, duration):
             if cues:
                 return sorted(cues, key=lambda cue: cue['sourceSeconds'])
     return []
+
+
+def _opening_percussive_audio(y, hop, librosa):
+    """Apply the percussive half of Librosa HPSS with 1-D median filters."""
+    import numpy as np
+    from scipy.ndimage import median_filter
+
+    magnitude, phase = librosa.magphase(librosa.stft(y, hop_length=hop))
+    harmonic = np.empty_like(magnitude, order="C")
+    percussive = np.empty_like(magnitude, order="F")
+    # Each HPSS filter covers one axis. Passing contiguous vectors allows
+    # SciPy to use its rolling rank filter instead of the general 2-D filter.
+    for row, filtered in zip(magnitude, harmonic):
+        median_filter(np.ascontiguousarray(row), size=31, mode="reflect", output=filtered)
+    for column, filtered in zip(magnitude.T, percussive.T):
+        median_filter(np.ascontiguousarray(column), size=31, mode="reflect", output=filtered)
+    mask = librosa.util.softmask(percussive, harmonic * 3.0, power=2.0)
+    spectrum = (magnitude * mask) * phase
+    return librosa.istft(spectrum, hop_length=hop, dtype=y.dtype, length=len(y))
 
 
 def cues_from_whole_grid(grid, source, audio, sr):

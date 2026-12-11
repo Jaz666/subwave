@@ -12,6 +12,19 @@ from beat_this_grid import BT_SR, PREPROCESSING_VERSION, SMALL0_SHA256
 
 
 class StemBeatsCueTests(unittest.TestCase):
+    def test_opening_percussion_matches_librosa(self):
+        import librosa
+        from stem_beats_cues import _opening_percussive_audio
+
+        rng = np.random.default_rng(42)
+        audio = rng.normal(0, .1, BT_SR).astype(np.float32)
+        audio[:BT_SR // 3] = 0
+        for samples in (audio, np.zeros(2048, dtype=np.float32)):
+            with self.subTest(length=len(samples)):
+                expected = librosa.effects.percussive(samples, margin=3, hop_length=256)
+                actual = _opening_percussive_audio(samples, 256, librosa)
+                np.testing.assert_array_equal(actual, expected)
+
     def test_cue_fitting_reuses_grid_and_rejects_a_different_source(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "steady.wav"
