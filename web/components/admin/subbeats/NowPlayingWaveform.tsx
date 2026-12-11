@@ -28,6 +28,8 @@ type VisualEvents = {
   jingle?: { airedAt: string; durationMs: number } | null;
   bed?: { airedAt: string; durationMs?: number } | null;
   stemTransition?: StemTransition | null;
+  deckAudio?: Array<{ id: string; startedAt?: string; sourceIn: number; sourceOut?: number;
+    clip?: { file: string; seconds: number }; lead?: { file: string; seconds: number } }>;
   stemStatus?: {
     currentHeadGrid: boolean | null;
     currentTailGrid: boolean | null;
@@ -38,7 +40,12 @@ type VisualEvents = {
 const EMPTY_SPEECH_FORECASTS: NonNullable<VisualEvents['speechForecasts']> = [];
 type DeckTrack = { id: string; duration: number; startedAt: number; colorRole: 'accent' | 'accent2'; playedSeconds?: number };
 type TransitionMarker = { airedAt: number; label: string };
-type WaveformPeakResponse = { durationSec: number; peaks: number[] };
+type WaveformPeakResponse = {
+  durationSec: number;
+  peaks: number[];
+  beatsMs?: number[];
+  downbeatsMs?: number[];
+};
 
 export function MixingDeskStatus() {
   const { nowPlaying } = useStationFeed();
@@ -88,29 +95,36 @@ function cssRgb([r, g, b]: readonly number[]): string {
   return `rgb(${r} ${g} ${b})`;
 }
 
-function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, playedSeconds, onDuration, onError }: {
+function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, playedSeconds, onDuration, onError,
+  sourceIn = 0, mixClip, showBeatMarks }: {
   id: string;
   adminFetch: (path: string, init?: RequestInit) => Promise<Response>;
   color: string;
   pxPerSec: number;
   expectedDuration: number;
+  sourceIn?: number;
+  mixClip?: string;
   playedSeconds?: number;
   onDuration: (id: string, seconds: number) => void;
   onError: () => void;
+  showBeatMarks: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const segment = useRef<HTMLDivElement>(null);
   const player = useRef<WaveSurfer | null>(null);
+  const [missingMix, setMissingMix] = useState(false);
   const [decodedDuration, setDecodedDuration] = useState<number | null>(null);
+  const [beatGrid, setBeatGrid] = useState<{ beatsMs: number[]; downbeatsMs: number[] } | null>(null);
   const duration = decodedDuration ?? expectedDuration;
   const width = Math.max(1, duration * pxPerSec);
-  const visibleWidth = Math.max(1, (playedSeconds ?? duration) * pxPerSec);
+  const visibleWidth = Math.max(1, (playedSeconds ?? Math.max(0, duration - sourceIn)) * pxPerSec);
   const renderOptions = useRef({ width, pxPerSec, color });
 
   useLayoutEffect(() => {
     segment.current?.style.setProperty('width', `${visibleWidth}px`);
     host.current?.style.setProperty('width', `${width}px`);
-  }, [width, visibleWidth]);
+    host.current?.style.setProperty('transform', `translateX(${-sourceIn * pxPerSec}px)`);
+  }, [width, visibleWidth, sourceIn, pxPerSec]);
 
   useLayoutEffect(() => {
     renderOptions.current = { width, pxPerSec, color };
@@ -124,9 +138,12 @@ function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, played
     void (async () => {
       try {
         // admin-query-imperative: now-playing-waveform-peaks
-        const response = await adminResponse(adminFetch, `/now-playing/waveform-peaks?id=${encodeURIComponent(id)}`, { signal: abort.signal });
+        const endpoint = mixClip ? `/now-playing/stem-mix-peaks?clip=${encodeURIComponent(mixClip)}`
+          : `/now-playing/waveform-peaks?id=${encodeURIComponent(id)}`;
+        const response = await adminResponse(adminFetch, endpoint, { signal: abort.signal });
         const waveform = await response.json() as WaveformPeakResponse;
         if (abort.signal.aborted || !host.current) return;
+        if (!mixClip) setBeatGrid({ beatsMs: waveform.beatsMs ?? [], downbeatsMs: waveform.downbeatsMs ?? [] });
         const { default: WaveSurfer } = await import('wavesurfer.js');
         if (abort.signal.aborted || !host.current) return;
         const options = renderOptions.current;
@@ -156,11 +173,14 @@ function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, played
           const actual = instance?.getDuration() ?? 0;
           if (actual > 0) {
             setDecodedDuration(actual);
-            onDuration(id, actual);
+            if (!mixClip) onDuration(id, actual);
           }
         });
       } catch {
-        if (!abort.signal.aborted) onError();
+        if (!abort.signal.aborted) {
+          if (mixClip) setMissingMix(true);
+          else onError();
+        }
       }
     })();
     return () => {
@@ -168,9 +188,27 @@ function DeckSegment({ id, adminFetch, color, pxPerSec, expectedDuration, played
       if (player.current === instance) player.current = null;
       instance?.destroy();
     };
-  }, [adminFetch, id, onDuration, onError]);
+  }, [adminFetch, id, mixClip, onDuration, onError]);
 
-  return <div ref={segment} className={styles.segment} data-track-id={id}><div ref={host} className="h-full" /></div>;
+  const downbeats = useMemo(() => new Set(beatGrid?.downbeatsMs ?? []), [beatGrid]);
+
+  return <div ref={segment} className={styles.segment} data-track-id={id}>
+    {missingMix && <span className="text-muted">Stem transition</span>}
+    <div ref={host} className="h-full" />
+    {showBeatMarks && !mixClip && beatGrid?.beatsMs.length ? <svg className={styles.beatOverlay}
+      viewBox={`0 0 ${Math.max(1, visibleWidth)} 44`} preserveAspectRatio="none" aria-hidden="true">
+      {beatGrid.beatsMs.map((at, index) => {
+        const x = (at / 1000 - sourceIn) * pxPerSec;
+        if (x < 0 || x > visibleWidth) return null;
+        const downbeat = downbeats.has(at);
+        return <g key={`${at}-${index}`}>
+          <line className={styles.beatTickOutline} x1={x} x2={x} y1={downbeat ? 0 : 7} y2={downbeat ? 44 : 23} />
+          <line className={downbeat ? styles.downbeatTick : styles.beatTick}
+            x1={x} x2={x} y1={downbeat ? 0 : 7} y2={downbeat ? 44 : 23} />
+        </g>;
+      })}
+    </svg> : null}
+  </div>;
 }
 
 export default function NowPlayingWaveform() {
@@ -197,18 +235,19 @@ export default function NowPlayingWaveform() {
   const [message, setMessage] = useState('');
   const [expandedPair, setExpandedPair] = useState<string | null>(null);
   const [autoPreview, setAutoPreview] = useState(false);
+  const [showBeatMarks, setShowBeatMarks] = useState(false);
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
   const [syncReady, setSyncReady] = useState(false);
   const currentId = nowPlaying?.subsonic_id;
   const visualEvents = useAdminQuery<VisualEvents>({
-    key: waveformKeys.events(currentId),
+    key: [...waveformKeys.events(currentId), leadMs],
     adminFetch,
     enabled: !!currentId && hydrated && !needsAuth,
     staleTime: 0,
     refetchInterval: 1000,
     placeholderData: previous => previous,
     request: (fetcher, signal) => adminJson<VisualEvents>(fetcher,
-      `/now-playing/visual-events?id=${encodeURIComponent(currentId!)}`, undefined, signal),
+      `/now-playing/visual-events?id=${encodeURIComponent(currentId!)}&leadMs=${leadMs}`, undefined, signal),
   });
   const events = visualEvents.data;
   const jingle = events?.jingle ?? null;
@@ -239,10 +278,20 @@ export default function NowPlayingWaveform() {
   }, [syncOffsetMs, syncReady]);
   const transition = queuedTransition(state, currentId, leadMs);
   const stemWindow = stemTransition ? stemTransitionWindow(stemTransition, transition?.airedAt, leadMs) : null;
-  const stemStartConfirmed = Number.isFinite(Date.parse(stemTransition?.incomingAiredAt ?? ''));
+  const stemStartConfirmed = stemWindow?.confirmed === true;
   const confirmedStemStartAt = stemStartConfirmed ? stemWindow?.startAt ?? null : null;
-  const currentPlaybackSpan = currentStartedAt > 0 && stemTransition?.kind === 'stem-beats' && stemTransition.outgoingId === currentId && stemWindow
-    ? Math.max(0,(stemWindow.startAt+stemTransition.incomingAtSec*1000-currentStartedAt)/1000) : currentDuration;
+  const deckAudio = events?.deckAudio;
+  const audioFor = (id: string | undefined) => deckAudio?.find(track => track.id === id);
+  const currentAudio = audioFor(currentId);
+  const sourceSpan = (id: string | undefined, duration: number) => {
+    const audio = audioFor(id);
+    return Math.max(0, Math.min(duration || audio?.sourceOut || 0, audio?.sourceOut ?? Infinity) - (audio?.sourceIn ?? 0))
+      + (audio?.clip?.seconds ?? 0) + (audio?.lead?.seconds ?? 0);
+  };
+  const currentPlaybackSpan = currentAudio
+    ? sourceSpan(currentId, currentDuration)
+    : currentStartedAt > 0 && stemTransition?.outgoingId === currentId && stemWindow
+      ? Math.max(0, (stemWindow.startAt - currentStartedAt) / 1000) : currentDuration;
   const previousPlayback = useRef({ currentId, nextId, transition });
   const sidePadding = viewportWidth / 2;
   const pxPerSec = viewportWidth / (HISTORY_SECONDS * 2);
@@ -333,7 +382,7 @@ export default function NowPlayingWaveform() {
   }, [elapsed]);
 
   const historySeconds = visibleHistoryTracks.reduce((total, track) => total + trackSpan(track), 0);
-  const totalTimelineSec = trimmedHistorySeconds + historySeconds + currentPlaybackSpan + bufferedDuration + nextDuration;
+  const totalTimelineSec = trimmedHistorySeconds + historySeconds + currentPlaybackSpan + sourceSpan(bufferedId, bufferedDuration) + sourceSpan(nextId, nextDuration);
   const timelineWidth = Math.max(viewportWidth, sidePadding * 2 + (PLAYHEAD_START_SECONDS + totalTimelineSec) * pxPerSec);
   // One list keeps a preloaded WaveSurfer instance mounted as its role changes.
   const deckTracks = [...visibleHistoryTracks];
@@ -523,6 +572,9 @@ export default function NowPlayingWaveform() {
         <span className={styles.estimatedLegend}><i aria-hidden="true" ref={element => {
           if (element) element.style.setProperty('--marker-color', colors.current);
         }} />Estimated speech</span>
+        <button type="button" className={styles.beatToggle} aria-pressed={showBeatMarks}
+          title="Show measured beat ticks and stronger bar downbeats where a whole-track grid is saved"
+          onClick={() => setShowBeatMarks(value => !value)}>Beats</button>
         {preparedSpeech && <span className={styles.preparedSpeech} title="Prepared speech can still be dropped before it airs." role="status">Speech ready</span>}
         {speechPreparing && <span className={styles.preparedSpeech} role="status">Speech preparing</span>}
         <span className={styles.trackTime} aria-label="Listener playback time"
@@ -540,9 +592,30 @@ export default function NowPlayingWaveform() {
       <div ref={viewport} className={styles.viewport} aria-label="Scrolling current and next track waveforms">
         <div ref={waveformTimeline} className={styles.timeline}>
           <div ref={leadingPadding} className="shrink-0" aria-hidden="true" />
-          {deckTracks.map(track => <DeckSegment key={track.id} id={track.id} adminFetch={adminFetch}
-            color={colors[track.colorRole === 'accent' ? 'current' : 'next']} pxPerSec={pxPerSec}
-            expectedDuration={track.duration} playedSeconds={track.playedSeconds} onDuration={updateTrackDuration} onError={onError} />)}
+          {deckTracks.flatMap(track => {
+            const audio = audioFor(track.id);
+            const clip = audio?.clip;
+            const color = colors[track.colorRole === 'accent' ? 'current' : 'next'];
+            const span = track.playedSeconds ?? sourceSpan(track.id, track.duration);
+            const clipSpan = Math.min(span, clip?.seconds ?? 0);
+            const nativeSpan = Math.max(0, sourceSpan(track.id, track.duration) - (clip?.seconds ?? 0) - (audio?.lead?.seconds ?? 0));
+            const sourceSeconds = Math.min(span - clipSpan, nativeSpan);
+            const leadSpan = Math.min(Math.max(0, span - clipSpan - sourceSeconds), audio?.lead?.seconds ?? 0);
+            return [
+              ...(clip && clipSpan > 0 ? [<DeckSegment key={clip.file} id={track.id} mixClip={clip.file}
+                adminFetch={adminFetch} color={color} pxPerSec={pxPerSec} expectedDuration={clip.seconds}
+                playedSeconds={clipSpan} onDuration={updateTrackDuration} onError={onError}
+                showBeatMarks={showBeatMarks} />] : []),
+              <DeckSegment key={track.id} id={track.id} adminFetch={adminFetch} color={color} pxPerSec={pxPerSec}
+                expectedDuration={track.duration} playedSeconds={sourceSeconds}
+                sourceIn={audio?.sourceIn} onDuration={updateTrackDuration} onError={onError}
+                showBeatMarks={showBeatMarks} />,
+              ...(audio?.lead && leadSpan > 0 ? [<DeckSegment key={audio.lead.file} id={track.id}
+                mixClip={audio.lead.file} adminFetch={adminFetch} color={color} pxPerSec={pxPerSec}
+                expectedDuration={audio.lead.seconds} playedSeconds={leadSpan}
+                onDuration={updateTrackDuration} onError={onError} showBeatMarks={showBeatMarks} />] : []),
+            ];
+          })}
           <div ref={trailingPadding} className="shrink-0" aria-hidden="true" />
           {observedTransitions.map(marker => <div key={marker.airedAt} className={`${styles.transitionMarker} ${styles.observedTransitionMarker}`} role="img"
             aria-label={`Observed incoming entry: ${marker.label}`} title={`Observed incoming entry: ${marker.label}`} data-observed="true"
@@ -599,7 +672,7 @@ export default function NowPlayingWaveform() {
         </div>
       </div>
       {expanded && stemTransition && <LiveStemPreview key={pairKey}
-        transition={stemTransition} startAt={confirmedStemStartAt} nowMs={clockMs} adminFetch={adminFetch} colors={stemColors}
+        transition={stemTransition} startAt={confirmedStemStartAt} nowMs={clockMs} syncOffsetMs={syncOffsetMs} adminFetch={adminFetch} colors={stemColors}
         outgoing={trackLabel(stemTransition.outgoingId)} incoming={trackLabel(stemTransition.incomingId)} />}
     </div>
     {message && <p className="text-xs text-muted" role="status">{message}</p>}

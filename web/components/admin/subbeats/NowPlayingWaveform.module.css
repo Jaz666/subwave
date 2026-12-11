@@ -29,6 +29,55 @@
   overflow: hidden;
 }
 
+.beatOverlay {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.beatTickOutline {
+  stroke: var(--bg);
+  stroke-width: 3.5;
+  stroke-linecap: round;
+  opacity: 0.9;
+}
+
+.beatTick {
+  stroke: var(--ink);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.downbeatTick {
+  stroke: var(--accent-2);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.beatToggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid color-mix(in oklab, var(--ink) 18%, transparent);
+  border-radius: 3px;
+  padding-inline: 5px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.beatToggle[aria-pressed="true"] {
+  border-color: color-mix(in oklab, var(--accent) 55%, transparent);
+  color: var(--accent);
+}
+
+.beatToggle:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
 .timeline {
   display: flex;
   align-items: center;
