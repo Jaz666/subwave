@@ -1,19 +1,22 @@
 'use client';
 
 import { useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftToLine, ArrowRightToLine, ListPlus, RefreshCw } from 'lucide-react';
 import { adminJson, useAdminQuery, type AdminFetch } from '../../lib/admin-query';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { fetchPlaylistDetail, playlistKeys, usePlaylistIndexQuery } from './playlist-builder/queries';
-import { Thumb } from './library/bits';
+import { PreviewBar, PreviewButton, usePreviewControls } from './library/PreviewControls';
 import { MixingDeskStatusIcon } from './stems/MixingDeskStatusIcon';
+import { refreshPlaylistCatalogues } from './playlist-cache';
 
 const PAGE_SIZE = 25;
 // Matches the backfill endpoint's explicit trackIds limit.
 const MAX_PREP_TRACKS = 5000;
+const CUE_TEST_PLAYLIST_NAME = 'Stem Beats Cue Test';
 const selectClassName = 'h-10 w-full min-w-0 border border-input bg-field px-3 text-[13px] text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none';
-type CueFilter = 'all' | 'incoming' | 'outgoing' | 'both' | 'none' | 'unscanned';
+type CueFilter = 'all' | 'incoming' | 'outgoing' | 'both' | 'missing-one-side' | 'none' | 'unscanned';
 
 export type StemBeatsCandidate = {
   id: string;
@@ -25,11 +28,12 @@ export type StemBeatsCandidate = {
   outgoingReady: boolean;
 };
 
-export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisabled, adminFetch, onScanned }: {
+export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisabled, saveDisabled = false, adminFetch, onScanned }: {
   tracks: StemBeatsCandidate[];
   loading: boolean;
   error: boolean;
   scanDisabled: boolean;
+  saveDisabled?: boolean;
   adminFetch: AdminFetch;
   onScanned: () => Promise<unknown>;
 }) {
@@ -41,9 +45,12 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
   const [showUnscanned, setShowUnscanned] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [scanBusy, setScanBusy] = useState(false);
+  const [saveBusy, setSaveBusy] = useState(false);
   const [queuing, setQueuing] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
   const [requestedPage, setPage] = useState(0);
+  const queryClient = useQueryClient();
+  const { snap, player, linkFor } = usePreviewControls();
   const playlists = usePlaylistIndexQuery(adminFetch, true);
   const playlist = useAdminQuery({
     key: playlistKeys.detail(playlistId),
@@ -70,6 +77,7 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
         || (cueFilter === 'incoming' && item.incomingReady)
         || (cueFilter === 'outgoing' && item.outgoingReady)
         || (cueFilter === 'both' && item.incomingReady && item.outgoingReady)
+        || (cueFilter === 'missing-one-side' && item.incomingReady !== item.outgoingReady)
         || (cueFilter === 'unscanned' && !item.scanned)
         || (cueFilter === 'none' && item.scanned && !item.incomingReady && !item.outgoingReady)));
   }, [album, artist, available, cueFilter, track]);
@@ -109,7 +117,7 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
     try {
       await adminJson(adminFetch, '/library/beat-grids/backfill', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trackIds: batch }),
+        body: JSON.stringify({ trackIds: batch, refreshCues: true }),
       });
       setSelected(current => {
         const remaining = new Set(current);
@@ -124,6 +132,38 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
       setFeedback(reason instanceof Error ? reason.message : 'Selected tracks could not be scanned.');
     } finally {
       setScanBusy(false);
+    }
+  };
+
+  const saveCueTestPlaylist = async () => {
+    if (saveBusy || loading || error || saveDisabled || !filtered.length || playlists.isError) return;
+    const tracksToSave = filtered;
+    setSaveBusy(true);
+    setFeedback('');
+    try {
+      const latest = await playlists.refetch();
+      if (latest.isError) throw new Error('Navidrome playlists could not be loaded.');
+      const existing = latest.data?.find(item => item.name.trim().toLocaleLowerCase()
+        === CUE_TEST_PLAYLIST_NAME.toLocaleLowerCase());
+      if (existing?.synced) {
+        throw new Error(`“${CUE_TEST_PLAYLIST_NAME}” is managed by a saved recipe. Rename that playlist before replacing it.`);
+      }
+      const result = await adminJson<{ playlist?: { id?: string } | null }>(adminFetch, '/playlists', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: CUE_TEST_PLAYLIST_NAME,
+          songIds: tracksToSave.map(item => item.id),
+          playlistId: existing?.id,
+          keepInSync: false,
+        }),
+      });
+      const playlistId = existing?.id || result.playlist?.id;
+      await refreshPlaylistCatalogues(queryClient, playlistId ? [playlistId] : []);
+      setFeedback(`Saved ${tracksToSave.length.toLocaleString()} filtered tracks to “${CUE_TEST_PLAYLIST_NAME}”.`);
+    } catch (reason) {
+      setFeedback(reason instanceof Error ? reason.message : 'The cue-ready playlist could not be saved.');
+    } finally {
+      setSaveBusy(false);
     }
   };
 
@@ -149,11 +189,19 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
         <h3 id="stem-beats-cue-ready" className="text-sm font-semibold">{playlistId || showUnscanned || cueFilter === 'none' || cueFilter === 'unscanned' ? 'Stem Beats tracks' : 'Cue-ready tracks'}</h3>
         <span className="text-xs text-muted">{filtered.length.toLocaleString()} shown · {available.length.toLocaleString()} total</span>
       </div>
-      <Button variant="outline" className="min-h-9" disabled={cannotScan} onClick={() => void scanSelection()}>
-        <RefreshCw size={14} />
-        {scanBusy ? 'Starting prep…' : needsBatches ? `Scan next ${MAX_PREP_TRACKS.toLocaleString()}`
-          : `Scan selection${selectedIds.length ? ` (${selectedIds.length.toLocaleString()})` : ''}`}
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" className="min-h-9"
+          disabled={saveBusy || loading || error || saveDisabled || !filtered.length || playlists.isPending || playlists.isError}
+          onClick={() => void saveCueTestPlaylist()}>
+          <ListPlus size={14} />
+          {saveBusy ? 'Saving playlist…' : `Save filtered playlist (${filtered.length.toLocaleString()})`}
+        </Button>
+        <Button variant="outline" className="min-h-9" disabled={cannotScan} onClick={() => void scanSelection()}>
+          <RefreshCw size={14} />
+          {scanBusy ? 'Starting prep…' : needsBatches ? `Scan next ${MAX_PREP_TRACKS.toLocaleString()}`
+            : `Scan selection${selectedIds.length ? ` (${selectedIds.length.toLocaleString()})` : ''}`}
+        </Button>
+      </div>
     </div>
 
     {!playlistId && <label className="flex w-fit items-center gap-2 text-xs text-muted">
@@ -189,6 +237,7 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
           <option value="incoming">Incoming cue</option>
           <option value="outgoing">Outgoing cue</option>
           <option value="both">Both cues</option>
+          <option value="missing-one-side">Missing Head/Tail Cue</option>
           <option value="none">No Cues</option>
           <option value="unscanned">Not yet scanned</option>
         </select>
@@ -212,6 +261,9 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
     </div>
 
     {playlists.isError && <p className="text-sm text-destructive" role="alert">Navidrome playlists could not be loaded.</p>}
+    <p className="text-xs text-muted">
+      Saves the filtered tracks to the Navidrome playlist “{CUE_TEST_PLAYLIST_NAME}”. Choose “Both cues” to save only tracks with head and tail cues; the other filters narrow the playlist too. Saving again refreshes its contents.
+    </p>
     {playlistError && <p className="text-sm text-destructive" role="alert">Tracks from this playlist could not be loaded.</p>}
     {playlistLoading && <p className="text-sm text-muted" role="status">Loading playlist tracks…</p>}
     {error && <p className="text-sm text-destructive" role="alert">Stem Beats preparation results are unavailable.</p>}
@@ -226,23 +278,26 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
     {feedback && <p className="text-xs text-muted" role="status">{feedback}</p>}
 
     {visible.length > 0 && <div className="max-h-[90rem] overflow-y-auto border border-ink/25" role="list" aria-label="Stem Beats tracks">
-      {visible.map(item => <div key={item.id} role="listitem" className="flex min-w-0 items-center gap-3 border-b border-dashed border-[var(--separator-strong)] px-3 py-2 last:border-b-0 sm:px-4">
-        <input type="checkbox" className="size-4 shrink-0 accent-[var(--accent)]" aria-label={`Select ${item.title} for Stem Beats scan`}
-          checked={selected.has(item.id)} disabled={selectionDisabled}
-          onChange={event => updateSelection([item], event.target.checked)} />
-        <Thumb track={{ id: item.id, title: item.title, artist: item.artist, album: item.album }} />
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium text-ink">{item.title || 'Unknown track'}</div>
-          <div className="truncate text-xs text-muted">{item.artist || 'Unknown artist'}{item.album ? ` · ${item.album}` : ''}{!item.scanned && <span className="ml-2">Not scanned</span>}</div>
+      {visible.map(item => <div key={item.id} role="listitem" className="min-w-0 border-b border-dashed border-[var(--separator-strong)] px-3 py-2 last:border-b-0 sm:px-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <input type="checkbox" className="size-4 shrink-0 accent-[var(--accent)]" aria-label={`Select ${item.title} for Stem Beats scan`}
+            checked={selected.has(item.id)} disabled={selectionDisabled}
+            onChange={event => updateSelection([item], event.target.checked)} />
+          <PreviewButton track={item} snap={snap} onPress={() => player?.toggle(item.id, linkFor(item.id))} />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-medium text-ink">{item.title || 'Unknown track'}</div>
+            <div className="truncate text-xs text-muted">{item.artist || 'Unknown artist'}{item.album ? ` · ${item.album}` : ''}{!item.scanned && <span className="ml-2">Not scanned</span>}</div>
+          </div>
+          <span className="flex shrink-0 items-center gap-1.5" role="group" aria-label="Stem Beats cue roles">
+            <MixingDeskStatusIcon icon={ArrowLeftToLine} grid state={item.incomingReady ? 'suitable' : 'unavailable'} label={`Incoming cue: ${item.incomingReady ? 'ready' : 'unavailable'}`} />
+            <MixingDeskStatusIcon icon={ArrowRightToLine} grid state={item.outgoingReady ? 'suitable' : 'unavailable'} label={`Outgoing cue: ${item.outgoingReady ? 'ready' : 'unavailable'}`} />
+          </span>
+          <Button variant="outline" className="min-h-9 shrink-0 px-2.5" disabled={!!queuing} onClick={() => void queueTrack(item)}
+            title="Add to queue" aria-label={`Add ${item.title} to queue`}>
+            {queuing === item.id ? '…' : <><ListPlus size={13} /><span className="hidden sm:inline">Queue</span></>}
+          </Button>
         </div>
-        <span className="flex shrink-0 items-center gap-1.5" role="group" aria-label="Stem Beats cue roles">
-          <MixingDeskStatusIcon icon={ArrowLeftToLine} grid state={item.incomingReady ? 'suitable' : 'unavailable'} label={`Incoming cue: ${item.incomingReady ? 'ready' : 'unavailable'}`} />
-          <MixingDeskStatusIcon icon={ArrowRightToLine} grid state={item.outgoingReady ? 'suitable' : 'unavailable'} label={`Outgoing cue: ${item.outgoingReady ? 'ready' : 'unavailable'}`} />
-        </span>
-        <Button variant="outline" className="min-h-9 shrink-0 px-2.5" disabled={!!queuing} onClick={() => void queueTrack(item)}
-          title="Add to queue" aria-label={`Add ${item.title} to queue`}>
-          {queuing === item.id ? '…' : <><ListPlus size={13} /><span className="hidden sm:inline">Queue</span></>}
-        </Button>
+        {snap.id === item.id && player && <PreviewBar track={item} snap={snap} player={player} />}
       </div>)}
     </div>}
 

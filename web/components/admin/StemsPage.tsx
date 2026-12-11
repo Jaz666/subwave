@@ -174,7 +174,8 @@ export default function StemsPage() {
           </div>}
           {cancelError && <p role="alert" className="text-sm text-destructive">{cancelError}</p>}
           <StemBeatsCueReadyList tracks={candidateRows} loading={candidates.isPending} error={candidates.isError}
-            scanDisabled={!grids.data?.enabled || jobRunning} adminFetch={adminFetch} onScanned={refreshAfterSelection} />
+            scanDisabled={!grids.data?.enabled || jobRunning} saveDisabled={jobRunning}
+            adminFetch={adminFetch} onScanned={refreshAfterSelection} />
         </>}
         {settings.isError && <p role="alert" className="text-sm text-destructive">Stem settings are unavailable.</p>}
       </section>
