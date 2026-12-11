@@ -321,8 +321,15 @@ def independent_rhythm_incoming(y, sr, beats, downbeats, duration):
             bars_back = round((anchor - first_downbeat) / bar)
             origin = None
             projected = anchor - bars_back * bar
-            if bars_back > 0 and abs(projected - first_downbeat) <= max(.08, .12 * period):
-                origin = projected
+            tolerance = max(.08, .12 * period)
+            if bars_back > 0 and abs(projected - first_downbeat) <= tolerance:
+                # Long-grid drift can put a phrase that starts on the first
+                # measured beat just before t=0. Keep the measured opening
+                # downbeat as its origin instead of emitting a negative time.
+                if projected >= 0:
+                    origin = projected
+                elif first_downbeat <= tolerance and abs(projected) <= tolerance:
+                    origin = first_downbeat
             else:
                 bars_back = round(anchor / bar)
                 projected = anchor - bars_back * bar
