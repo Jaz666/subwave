@@ -5,7 +5,7 @@ import { lookAheadStampsCurrent } from '../skills/look-ahead.js';
 import { prepareEpisodeContext } from './show-preparation.js';
 // Queue class and public singleton; helper implementations live in queue/.
 
-import { readFile, readdir, stat, unlink } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import * as queueEdit from './queue-edit-policy.js';
@@ -17,7 +17,9 @@ import * as subsonic from '../music/subsonic.js';
 import { flowSelectionFits } from '../music/sub-flow-selection.js';
 import { discardFlow, expectFlowPlayback, flowPlaybackUri, sweepFlowAudio, type FlowPlayback } from '../music/sub-flow-playback.js';
 import * as mix from '../music/mix.js';
-import { cachedWholeBeatGrid, prepareQueuedWholeBeatGrid, wholeBeatGridEnabled } from '../music/whole-beat-grid.js';
+import { planStemBeatsPair } from '../music/stem-beats-pair.js';
+import { cachedWholeBeatGrid, prepareStemPairEvidence, prepareQueuedWholeBeatGrid, prioritizeQueuedWholeBeatGrid, wholeBeatGridEnabled } from '../music/whole-beat-grid.js';
+import { cancelAnalyzerJobWait } from '../music/analyzer-job-slot.js';
 import * as library from '../music/library.js';
 import * as lyricsSources from '../music/lyrics-sources.js';
 import * as loudness from '../music/loudness.js';
@@ -62,14 +64,15 @@ import { promptRecapEntries, VERBATIM_META } from './prompt-memory.js';
 import { claimOperatorPress, OPERATOR_PRESS_META, recordSpokenPress } from './operator-lines.js';
 import { micPublic } from './mic-state.js';
 import { afterHoldCancel, MIC_HOLD_FILE, MIC_HOLD_FILE_MAX_AGE_MS } from './mic-policy.js';
-import { dropBoothText } from './voice-drop.js';
+import { dropBoothText, PLACED_DIR } from './voice-drop.js';
+import { currentPlacement, placedLineStale, type PlaceRefusal, type PlacementScope } from './placed-line.js';
 import { bedRefitNeeded, dropFates, placementRefusal, type DropRemovalCause } from './drop-placement-policy.js';
 import { getFullContext, getClockContext, energyForDaypart, previewedShowHandover } from '../context.js';
 import * as settings from '../settings.js';
 import { showKeyAt } from './show-boundary.js';
 import { programmeShowKey } from './resume-show.js';
 import { TRANSITION_EFFECTS, type TransitionEffect } from '../settings/vocab.js';
-import type { MixDropReason, SeamRead } from '../schemas/transitions.js';
+import type { MixDropReason, SeamAskRefusal, SeamRead } from '../schemas/transitions.js';
 import { buildSeamRead, readSeamMarkers } from './seam-read.js';
 import { logEvent } from '../observability/events.js';
 import { recordPlaybackFailure } from '../observability/playback-failures.js';
@@ -120,6 +123,8 @@ import {
   remainingSec,
   shouldDeadlinePick,
   DEADLINE_PICK_COOLDOWN_SEC,
+  HARD_DEADLINE_SEC,
+  STEM_BEATS_PICK_LEAD_SEC,
 } from './drain-policy.js';
 import {
   commitSatisfied,
@@ -135,12 +140,16 @@ import type { FadeRefusalReason, SkipRefusalReason } from '../schemas/dj.js';
 import * as fadePolicy from './fade-policy.js';
 import * as stemBlend from './stem-blend.js';
 import { gridTransitionPolicy } from './grid-transition-policy.js';
+import * as stemBeats from './stem-beats.js';
+import { regularStemBlendsEnabled, regularStemWorkingMode, stemBeatsEnabled } from './regular-stem-mode.js';
 import * as pickStems from './pick-stems.js';
 import type {
+  DjGestures,
   DjLogEntry,
   NowPlaying,
   Persona,
   PlacedDrop,
+  PlacedLine,
   QueueItem,
   RecentPlay,
   Track,
@@ -151,7 +160,10 @@ import {
   EMPTY_DJ_QUEUE_CLEAR_THRESHOLD,
   effectiveStartedAtIso,
   effectiveStartedAtMs,
+  heardAtMs,
+  heardDelayMs,
   handoffAnchorReachesBoundary,
+  bedLinkClockDriftSec,
   boundaryCarriesTrackVoice,
   exchangeSegment,
   formatAgo,
@@ -211,6 +223,7 @@ import {
   jingleWindow,
   lastAiredJingleFilename,
   interposedSince,
+  readJingleMarker,
   type QueuedVoice,
   type VoiceHandoff,
 } from './queue/voice-io.js';
@@ -223,6 +236,7 @@ import { picksAllowed } from './dj-budget.js';
 import { aiOnAir, onStationModeChange, setAutoReturnSource, setStationMode, stationModePublic } from './station-mode.js';
 import type { StationModeAutoReturn, StationModeView } from '../schemas/station-mode.js';
 import * as autoReturn from './auto-return-policy.js';
+import * as seamAsk from './seam-ask-policy.js';
 
 // A queue row's id (S2): short, opaque, unique enough within one queue.
 const newQid = () => randomBytes(6).toString('hex');
@@ -231,6 +245,35 @@ const newQid = () => randomBytes(6).toString('hex');
 // like any clip; their lengths were measured when they came in (voice-drop.ts).
 function dropsVoiceMs(drops: readonly PlacedDrop[]): number {
   return drops.reduce((sum, d) => sum + paddedSpeechMs(Math.round(d.durationSec * 1000)), 0);
+}
+
+// How the booth log names a placed press.
+function placedPressLabel(line: PlacedLine): string {
+  if (line.press === 'segment') return `${line.kind} segment`;
+  return line.press === 'say' ? 'line' : 'skill segment';
+}
+
+// A row's drops by press: a placed line may be several clips under one id
+// (an exchange), which a reader sees as one entry with their total length.
+function placedPresses(drops: readonly PlacedDrop[]) {
+  const out: {
+    id: string; kind: 'drop' | 'say' | 'segment' | 'skill'; type?: string; durationSec: number; by?: string;
+    lines?: { text: string; personaName: string | null }[];
+  }[] = [];
+  for (const d of drops) {
+    let p = out.find(o => o.id === d.id);
+    if (!p) {
+      p = {
+        id: d.id, kind: d.line ? d.line.press : 'drop', durationSec: 0,
+        ...(d.line ? { type: d.line.kind, lines: [] } : {}),
+        ...(d.by ? { by: d.by } : {}),
+      };
+      out.push(p);
+    }
+    p.durationSec = Math.round((p.durationSec + d.durationSec) * 10) / 10;
+    if (d.line) p.lines!.push({ text: normalizeForDisplay(d.line.text), personaName: d.line.persona?.name ?? null });
+  }
+  return out;
 }
 
 // The same drops, in the same order: what a bed was sized for still holds.
@@ -283,6 +326,9 @@ function releaseSleeveNoteUse(useId: string | null | undefined): void {
 const NOW_PLAYING_POLL_MS = 1500;
 // Two watcher ticks, so a song's opening always gets at least one offer.
 const OVERLAY_HEAD_WINDOW_MS = NOW_PLAYING_POLL_MS * 2;
+// Watcher ticks that look again for a jingle marker that landed after the
+// track it preceded was seen (#2519): it trails now-playing.json by ~50 ms.
+const HEARD_RECHECK_TICKS = 2;
 
 // Everything the outside world is told about ONE spoken segment, held in a
 // single value because it is now read twice — once when the clip is committed
@@ -592,6 +638,17 @@ class Queue {
   // it started, for the admin seam read (GET /dj/seam). Memory only: after a
   // restart the read has no label for the seam on air, which it says (absent).
   _airedSeam: { item: QueueItem; label: string | null } | null = null;
+  // A track that came on with no marker between it and the song before (#2519):
+  // the jingle marker lands ~50 ms after now-playing.json and the watcher can
+  // tick in between, so the next HEARD_RECHECK_TICKS ticks look again
+  // (recheckJingleSeam), and a late marker sets the seam label and the heard
+  // delay together. Null once found, run out, or the track has moved on.
+  private _jingleSeamRecheck: {
+    item: QueueItem;
+    outgoing: { track: Track; startedAt?: string } | null;
+    prevStartedMs: number;
+    ticksLeft: number;
+  } | null = null;
   _lastBedStartedAt = 0;               // bed-playing.json's last-seen startedAt — the edge onBedStarted fires on
   _recentEffects: string[] = [];  // the model's last few transition CHOICES — anti-streak guard + fed back into the pick event turn
   _mixApplied = new WeakSet<QueueItem>(); // items applyMixTransition has reached — their ask is the ledger's, not a pending one
@@ -614,6 +671,7 @@ class Queue {
   _handoffGenerationTimer: NodeJS.Timeout | null = null;
   _lengthDropped = new WeakSet<QueueItem>();
   _renderBlend = stemBlend.maybeRenderBlend;
+  _renderStemBeats = stemBeats.maybeRenderStemBeats;
   _pickStems = pickStems.maybeSeparateAtPick;
   _preparedBlends = new WeakMap<QueueItem, { successor: QueueItem; track: NonNullable<QueueItem['stemBlend']>['originalExit'] }>();
   _introRenders = new IntroRenderTracker<QueueItem>(); // timed-out pre-renders stay reusable by airIntro
@@ -632,6 +690,9 @@ class Queue {
   // onQueued has not reserved the song for it. Counted so an optional overlay
   // ID cannot take the song's opening from it (see whileTalkInFlight).
   _talkInFlight = 0;
+  private readonly _speechForecasts = new Map<string, {
+    voiceId: string; expectedAt: string; durationMs: number; text: string;
+  }>();
   _overlayMixerStatus = async () => overlayMixerStatus(await liquidsoapControl.sendCommand('jingle_overlay_status'));
   _onMusicStartedForJingles = jingleShowSync.onMusicStarted;
   _bedCatalog = beds.catalog;
@@ -1321,6 +1382,7 @@ class Queue {
     // Candidate admission is deferred out of the queue mutation. It is never
     // awaited and makes no provider request while the feature is off.
     admitSleeveNotesLater(track, 'queue');
+    void this.maybePrepareQueuedBeatGrid().catch(() => {});
     this.drainToLiquidsoap();  // fire-and-forget
     // LRCLIB synced-lyrics fallback (music/lyrics-sources.ts): asked now, while
     // the track waits its turn, so a refused lookup has minutes to clear before
@@ -1657,6 +1719,29 @@ class Queue {
       // fall back to the operator's crossfade setting like getAnnotatedUri.
       const entryCrossSec = bedPolicy.entryCrossSecFor(predecessor?.crossSec ?? settings.get()?.crossfadeDuration);
 
+      // airIntro also drops a link whose clock stamp has drifted past
+      // tolerance, and a seam that has already moved (the operator faded the
+      // track on air, a skip, a queue move) makes that drop knowable now.
+      // Judged against the running order's forecast of when the link would
+      // air, never the live clock: the seam is still a track or more away.
+      // A drifted link goes here and now, not just its bed: left on the item,
+      // airIntro would judge it again at the item's own start, an entry cross
+      // earlier, and a seam just inside that window would air the line
+      // unbedded over the song (queue/pure.ts bedLinkClockDriftSec, #2525).
+      if (!drops) {
+        const airsInSec = idx >= 0 ? this.upcomingTiming()[idx]?.airsInSec ?? null : null;
+        const driftSec = bedLinkClockDriftSec(item.linkClockAt, { nowMs: Date.now(), airsInSec, entryCrossSec });
+        if (driftSec != null) {
+          const stampIso = new Date(item.linkClockAt!).toISOString();
+          const wav = this.clearLink(item);
+          if (wav) void unlink(wav).catch(() => {});
+          this.log('link-skip', `Dropped link before "${item.track?.title}", and its bed — written to air at ${stampIso}, `
+            + `but this seam is forecast ${Math.abs(driftSec)}s ${driftSec > 0 ? 'later' : 'earlier'}, so any clock it states is wrong`);
+          this.persist();
+          return;
+        }
+      }
+
       const { bedSec, crossSec } = bedPolicy.bedLengthFor(voiceMs, cfg, entryCrossSec);
       const show = session.onAirShow();
       const allowed = allowedForShow(await this._bedCatalog(), show?.allowedBeds, b => b.name);
@@ -1694,7 +1779,7 @@ class Queue {
         // Marked committed before the await: once this handoff enters the
         // serialized next.txt writer, a host edit must not strip the matching
         // speech and leave an instrumental bed airing naked.
-        const written = await this._writeHandoff(config.liquidsoap.queueFile, beds.bedUri(path, { bedSec, crossSec }), { beforeWrite: () => !this.drainIneligible(item, true) });
+        const written = await this._writeHandoff(config.liquidsoap.queueFile, beds.bedUri(path, { bedSec, crossSec, entrySec: entryCrossSec }), { beforeWrite: () => !this.drainIneligible(item, true) });
         if (written === false) {
           delete item.bedded;
           delete item.bedEntrySec;
@@ -1749,6 +1834,38 @@ class Queue {
     }
   }
 
+  // The track a row follows at its seam: the row queued ahead of it, else the
+  // track on air. One read, for the drain and the operator's ask.
+  private seamPrevOf(item: QueueItem): Track | null {
+    const idx = this.upcoming.indexOf(item);
+    return (idx > 0 ? this.upcoming[idx - 1]?.track : null) || this.current?.track || null;
+  }
+
+  // Has the drain reached this row? Its ask is then the ledger's, and an
+  // operator ask on it is `handed-over`. djGestures outlives a restart, which
+  // empties _mixApplied.
+  private askHandedOver(item: QueueItem): boolean {
+    return item.sent === true || this._mixApplied.has(item) || item.track?.djGestures != null;
+  }
+
+  // A handed-over row a queue edit has back, whose operator entry ask lapsed
+  // with the edit: a fresh entry ask may land on it (seam-ask-policy.ts
+  // entryReopened, #2518).
+  private askEntryReopened(item: QueueItem): boolean {
+    return seamAsk.entryReopened({
+      sent: item.sent === true,
+      handedOver: this.askHandedOver(item),
+      ask: item.track?.operatorAsk,
+      prevId: this.seamPrevOf(item)?.id ?? null,
+      reopened: item.track?.askReopened === true,
+    });
+  }
+
+  // Whether an ask on `side` is refused as handed over.
+  private askHandedOverFor(item: QueueItem, side: 'entry' | 'exit'): boolean {
+    return this.askHandedOver(item) && !(side === 'entry' && this.askEntryReopened(item));
+  }
+
   applyMixTransition(item: QueueItem) {
     const persona: Persona | null = settings.getEffectivePersona();
     if (!item?.track) return;
@@ -1763,9 +1880,24 @@ class Queue {
       const ask = transitionAskOf(item.track);
       if (ask) item.track.transitionAsk = ask;
     }
+    // The operator's ask (#2511, seam-ask-policy.ts) takes its side's place on
+    // the DJ's flags, after the DJ's ask is recorded and before every strip
+    // below, which judge it as they judge the DJ's. Once: a resent row keeps
+    // what its first pass stripped. `djFlags` is the DJ's own flags, kept
+    // beside the track: every strip ahead of the anti-streak ledger takes them
+    // too (`stripDj`), so the ledger counts the model's choice exactly as it
+    // would without an ask. Null without one.
+    // An entry ask pressed behind another track than the one this row follows
+    // now has lapsed, and comes off here (the policy's entryAfter rule).
+    const askPrevId = this.seamPrevOf(item)?.id ?? null;
+    const lapsedAsk = seamAsk.lapsedEntry(item.track.operatorAsk, askPrevId);
+    const djFlags = seamAsk.overlayOperatorAsk(item.track, askPrevId);
+    if (lapsedAsk) this.log('mix', `operator ${lapsedAsk} ask lapsed (a queue edit put another track ahead of "${item.track.title}" since the press)`);
+    const stripDj = (kind: TransitionEffect) => { if (djFlags) delete djFlags[kind]; };
     // Persona flipped out of DJ mode between the pick and the drain: the
     // effects gate below never runs, so make sure no flag survives to annotate.
     if (!persona?.djMode) {
+      TRANSITION_EFFECTS.forEach(stripDj);
       if (item.track.sweep || item.track.washout || item.track.blend || item.track.dissolve || item.track.chop || item.track.loop) this.stripEffect(item.track, 'dj mode off', 'dj-mode-off');
       return;
     }
@@ -1780,7 +1912,9 @@ class Queue {
     // sweep shapes ENTRY and washout EXIT, so one pick can legitimately carry
     // both and switching off the sweep must not take the washout with it.
     for (const kind of TRANSITION_EFFECTS) {
-      if (item.track[kind] && !settings.effectEnabled(kind)) {
+      if (settings.effectEnabled(kind)) continue;
+      stripDj(kind);
+      if (item.track[kind]) {
         this.noteDrop(item.track, kind, 'switched-off');
         delete item.track[kind];
         this.log('mix', `${kind} dropped (switched off in settings)`);
@@ -1788,7 +1922,7 @@ class Queue {
     }
 
     const idx = this.upcoming.indexOf(item);
-    const prevTrack = (idx > 0 ? this.upcoming[idx - 1]?.track : null) || this.current?.track || null;
+    const prevTrack = this.seamPrevOf(item);
     // Stable within this synchronous drain action. Do not re-read queue state
     // after an await merely to decorate an exit-effect diagnostic.
     const successorTrack = idx >= 0 ? this.upcoming[idx + 1]?.track ?? null : null;
@@ -1801,6 +1935,7 @@ class Queue {
     if (!prevTrack) {
       // Nothing on-air to validate against (first track after boot) — an
       // effect on a cold start would garnish silence; drop it.
+      TRANSITION_EFFECTS.forEach(stripDj);
       if (item.track.sweep || item.track.washout || item.track.blend || item.track.dissolve || item.track.chop || item.track.loop) this.stripEffect(item.track, 'no predecessor', 'no-predecessor');
       return;
     }
@@ -1845,13 +1980,14 @@ class Queue {
     // Re-run wherever a later strip takes away what kept it off (a variety-
     // stripped washout or loop, a loop with no tempo): the cap's echo-out is
     // not a choice those strips ration.
-    const armCapWashout = () => {
-      if (cappedExit && !item.track.washout && !item.track.loop && settings.effectEnabled('washout')) {
-        item.track.washout = true;
-        item.track.washoutAuto = true;
+    const armCapWashout = (t: DjGestures = item.track) => {
+      if (cappedExit && !t.washout && !t.loop && settings.effectEnabled('washout')) {
+        t.washout = true;
+        t.washoutAuto = true;
       }
     };
     armCapWashout();
+    if (djFlags) armCapWashout(djFlags);
 
     // Ending-aware exit canvas (feature: outro analysis). The pair-sized
     // feature-1 value above can't be applied (#749), but a track's measured
@@ -1905,6 +2041,7 @@ class Queue {
     // which is still a live seam.
     if (item.stemSeam) {
       for (const k of ['sweep', 'blend', 'dissolve', 'chop'] as const) {
+        stripDj(k);
         if (item.track[k]) {
           this.noteDrop(item.track, k, 'stem-seam');
           delete item.track[k];
@@ -1923,6 +2060,7 @@ class Queue {
     // applyBoundaryStamps, with or without pair-drain.
     if (prevTrack.showFade) {
       for (const k of ['sweep', 'blend', 'dissolve', 'chop'] as const) {
+        stripDj(k);
         if (item.track[k]) {
           this.noteDrop(item.track, k, 'show-boundary');
           delete item.track[k];
@@ -1948,12 +2086,22 @@ class Queue {
     // Targeted, like the switch strip: only the counted ask goes. The blanket
     // stripEffect() also took the cap's auto-washout off a capped pick whose
     // ask was the third sweep, and the forced cut aired bare.
-    const choice = transitionAskOf(item.track);
+    // Under an operator ask the choice is read off the DJ's own flags, stripped
+    // above as the track's were, and this strip and the vetoes below take them
+    // too, so a resent row's ledger reads what it would with no ask. An
+    // operator ask on the choice's side is exempt: it already replaced the
+    // model's choice there, and a manual press skips the automatic gates.
+    const choice = transitionAskOf(djFlags ?? item.track);
     const last2 = this._recentEffects.slice(-2);
-    if (choice && choice !== 'normal' && last2.length >= 2 && last2.every(k => k === choice)) {
-      this.noteDrop(item.track, choice, 'variety');
-      delete item.track[choice];
-      this.log('mix', `${choice} dropped (variety — third ${choice} in a row)`);
+    const streak = choice && choice !== 'normal' && last2.length >= 2 && last2.every(k => k === choice) ? choice : null;
+    if (streak && djFlags) {
+      stripDj(streak);
+      armCapWashout(djFlags);
+    }
+    if (streak && !seamAsk.operatorOwnsSide(item.track, streak)) {
+      this.noteDrop(item.track, streak, 'variety');
+      delete item.track[streak];
+      this.log('mix', `${streak} dropped (variety — third ${streak} in a row)`);
       armCapWashout();
     }
     if (choice) {
@@ -1965,30 +2113,26 @@ class Queue {
     // they all yield to it (radio.liq enforces the same precedence; stripping
     // here keeps the pick log honest). Loops are FIFO-armed on their own
     // applyMixTransition pass, so prevTrack.loop is already validated.
-    if (item.track.sweep && prevTrack.loop) {
-      this.noteDrop(item.track, 'sweep', 'yields-to-exit');
-      delete item.track.sweep;
-      this.log('mix', 'sweep dropped (previous track already exits through a loop)');
-    }
-    if (item.track.sweep && !mix.effectAllowedFor('sweep', cur, next)) {
-      this.noteDrop(item.track, 'sweep', 'pair-fit');
-      delete item.track.sweep;
-      this.log('mix', 'sweep dropped (tracks too compatible — beat-blend beats a sweep)');
-    }
+    // The yield and pair-fit vetoes are seam-ask-policy.ts entryVeto, which the
+    // operator's press reads too, so it refuses what this would strip.
+    const vetoEntry = (kind: 'sweep' | 'blend' | 'dissolve' | 'chop', pairFitWhy: string) => {
+      const fits = () => mix.effectAllowedFor(kind, cur, next);
+      if (djFlags?.[kind] && seamAsk.entryVeto(kind, prevTrack, fits)) stripDj(kind);
+      if (!item.track[kind]) return;
+      const veto = seamAsk.entryVeto(kind, prevTrack, fits);
+      if (!veto) return;
+      this.noteDrop(item.track, kind, veto);
+      delete item.track[kind];
+      this.log('mix', veto === 'pair-fit'
+        ? `${kind} dropped (${pairFitWhy})`
+        : `${kind} dropped (previous track already exits through a ${(kind === 'dissolve' || kind === 'chop') && prevTrack.washout ? 'washout' : 'loop'})`);
+    };
+    vetoEntry('sweep', 'tracks too compatible — beat-blend beats a sweep');
     if (item.track.sweep) this.log('mix', `sweep armed → ${item.track.title}`);
     // blend is the sweep's mirror (entry-side, flagged on the incoming pick):
     // it only makes sense between COMPATIBLE tracks — the handover exposes a
     // clash rather than hiding it.
-    if (item.track.blend && prevTrack.loop) {
-      this.noteDrop(item.track, 'blend', 'yields-to-exit');
-      delete item.track.blend;
-      this.log('mix', 'blend dropped (previous track already exits through a loop)');
-    }
-    if (item.track.blend && !mix.effectAllowedFor('blend', cur, next)) {
-      this.noteDrop(item.track, 'blend', 'pair-fit');
-      delete item.track.blend;
-      this.log('mix', 'blend dropped (tracks clash — a handover needs a compatible pair)');
-    }
+    vetoEntry('blend', 'tracks clash — a handover needs a compatible pair');
     if (item.track.blend) this.log('mix', `blend armed → ${item.track.title}`);
     // dissolve (reverb wash) — blend's mirror: beatless ambience only earns
     // its place across a measurable clash. Also yields to a washout already
@@ -1996,16 +2140,7 @@ class Queue {
     // ending (echo tail vs ambient wash), and the washout may carry the
     // length-cap auto-arm. radio.liq enforces the same precedence as a
     // belt-and-braces guard; stripping here keeps the pick log honest.
-    if (item.track.dissolve && (prevTrack.washout || prevTrack.loop)) {
-      this.noteDrop(item.track, 'dissolve', 'yields-to-exit');
-      delete item.track.dissolve;
-      this.log('mix', `dissolve dropped (previous track already exits through a ${prevTrack.washout ? 'washout' : 'loop'})`);
-    }
-    if (item.track.dissolve && !mix.effectAllowedFor('dissolve', cur, next)) {
-      this.noteDrop(item.track, 'dissolve', 'pair-fit');
-      delete item.track.dissolve;
-      this.log('mix', 'dissolve dropped (tracks too compatible — a blend keeps the groove a wash would kill)');
-    }
+    vetoEntry('dissolve', 'tracks too compatible — a blend keeps the groove a wash would kill');
     if (item.track.dissolve) this.log('mix', `dissolve armed → ${item.track.title}`);
     // chop (crossfader cut) — the percussive clash move: the outgoing track is
     // gated rhythmically on its own beat, stabs thinning out as this pick rises
@@ -2015,16 +2150,7 @@ class Queue {
     // annotation has already been sent by the time this runs. Yields to a
     // washout riding the previous track's exit, same reasoning as the
     // dissolve: both gestures shape the same outgoing ending.
-    if (item.track.chop && (prevTrack.washout || prevTrack.loop)) {
-      this.noteDrop(item.track, 'chop', 'yields-to-exit');
-      delete item.track.chop;
-      this.log('mix', `chop dropped (previous track already exits through a ${prevTrack.washout ? 'washout' : 'loop'})`);
-    }
-    if (item.track.chop && !mix.effectAllowedFor('chop', cur, next)) {
-      this.noteDrop(item.track, 'chop', 'pair-fit');
-      delete item.track.chop;
-      this.log('mix', 'chop dropped (tracks too compatible — a beat-blend beats a cut)');
-    }
+    vetoEntry('chop', 'tracks too compatible — a beat-blend beats a cut');
     if (item.track.chop) {
       item.track.chopPeriod = mix.chopPeriodFor(cur.bpm);
       this.log('mix', `chop armed: ${item.track.chopPeriod}s gate → ${item.track.title}`);
@@ -2038,7 +2164,11 @@ class Queue {
     // loop needs the track's measured BPM — an arbitrary-length loop of an
     // unmeasured track is noise, not craft (editorial otherwise, like the
     // washout — the variety ledger rations it).
-    if (item.track.loop && !(next.bpm && next.bpm > 0)) {
+    if (djFlags?.loop && seamAsk.exitVeto('loop', next.bpm)) {
+      stripDj('loop');
+      armCapWashout(djFlags);
+    }
+    if (item.track.loop && seamAsk.exitVeto('loop', next.bpm)) {
       this.noteDrop(item.track, 'loop', 'no-tempo');
       delete item.track.loop;
       this.log('mix', 'loop dropped (no measured tempo — a loop needs a bar length)');
@@ -2076,6 +2206,39 @@ class Queue {
     }
   }
 
+  // Stamp the heard delay on a track a between-tracks jingle aired ahead of
+  // (queue/pure.ts heardDelayMs; the last marker of a run carries its whole
+  // wait). The outgoing track's own cross stamp is its buffered tail, else the
+  // station crossfade. Nothing is stored when the jingle is unmeasured.
+  private stampHeardDelay(item: QueueItem, outgoing: { track: Track } | null) {
+    const stampMs = item.startedAt ? Date.parse(item.startedAt) : NaN;
+    const own = Number(outgoing?.track?.crossSec);
+    const crossSec = Number.isFinite(own) && own > 0 ? own : Number(settings.get()?.crossfadeDuration);
+    const delay = heardDelayMs(stampMs, readJingleMarker(), Number.isFinite(crossSec) ? crossSec : null);
+    if (delay == null) return;
+    item.heardDelayMs = delay;
+    this.persist();
+  }
+
+  // The late-marker look (see _jingleSeamRecheck). Runs once per watcher tick
+  // after onTrackStarted; a marker that lands now sets the seam label the seam
+  // read shows, notes any entry gesture it stranded, and stamps the heard delay.
+  // The play record and event already went out with the first reading.
+  recheckJingleSeam() {
+    const r = this._jingleSeamRecheck;
+    if (!r) return;
+    if (this.current !== r.item) { this._jingleSeamRecheck = null; return; }
+    if (interposedSince(r.prevStartedMs) === 'jingle') {
+      this._jingleSeamRecheck = null;
+      const seam = seamRecordAtPlay(r.outgoing, r.item, 'jingle');
+      for (const k of seam.stranded) this.noteDrop(r.item.track, k, 'jingle-seam');
+      if (this._airedSeam?.item === r.item) this._airedSeam = { item: r.item, label: seam.label };
+      this.stampHeardDelay(r.item, r.outgoing);
+      return;
+    }
+    if (--r.ticksLeft <= 0) this._jingleSeamRecheck = null;
+  }
+
   // Seconds before the on-air track's EFFECTIVE end (min of tagged duration
   // and any cue_out stamped at its drain), or null when unknowable — boot,
   // recover, untracked auto plays. Null degrades every consumer to today's
@@ -2084,16 +2247,20 @@ class Queue {
     const cur = this.current;
     if (!cur?.startedAt) return null;
     const nowMs = Date.now();
-    const startedMs = effectiveStartedAtMs(cur, nowMs);
+    // Uncapped: after a jingle seam the track is first heard in the future,
+    // and the whole wait is still ahead of its end (#2519).
+    const startedMs = effectiveStartedAtMs(cur, nowMs, { uncapped: true });
     let durSec = Number(cur.track?.duration) || 0;
     if (!durSec && cur.track?.id) durSec = Number(library.get(cur.track.id)?.durationSec) || 0;
-    return remainingSec(
+    const remaining = remainingSec(
       nowMs,
       startedMs,
       durSec > 0 ? durSec : null,
       cur.cueOutSec ?? null,
       cur.cueInSec ?? null,
     );
+    if (remaining == null || !cur.stemSeam) return remaining;
+    return remaining + stemClipExtraSec(this.history[0], cur, Number(settings.get()?.crossfadeDuration) || 0);
   }
 
   // Record that the stream idle monitor froze the on-air track (#2403). If a
@@ -2266,14 +2433,19 @@ class Queue {
     return cut.cueOutSec;
   }
 
-  // Whether pair-aware drains are in effect. The toggle is transitions.
-  // pairDrain, but the feature only pays off under a DJ-mode persona — both
-  // consumers of the hold (applyPairStamps, maybeRenderBlend) no-op without
-  // djMode, so holding would cost dj_queue visibility (and a wider restart
-  // window) for nothing. Non-DJ personas keep the eager drain byte-for-byte.
+  // DJ-mode drains hold for a known successor so they can plan the seam.
+  // Personas without DJ mode hand tracks to the mixer as they become ready.
   pairDrainActive(): boolean {
-    return settings.get().transitions?.pairDrain !== false
-      && !!settings.getEffectivePersona()?.djMode;
+    return !!settings.getEffectivePersona()?.djMode;
+  }
+
+  latestStemPreparation() {
+    const blend = [...this.upcoming].reverse().find(item => item.stemBlend?.prepTiming)?.stemBlend
+      ?? [this.current, ...this.history].find(item => item?.stemBlend?.prepTiming)?.stemBlend;
+    return blend?.prepTiming ? {
+      kind: blend.kind,
+      ...blend.prepTiming,
+    } : null;
   }
 
   // Basenames of rendered transition clips that haven't AIRED yet — the clip
@@ -2333,7 +2505,7 @@ class Queue {
   // request arriving IS the successor arriving, so FIFO is never inverted by
   // draining around a held item). The watcher tick re-runs this as the clock
   // advances; past the hard deadline the item drains with track-intrinsic
-  // stamps only. transitions.pairDrain off → eager drain, today's behaviour.
+  // stamps only.
   // A sent music/bed/silence handoff is already owned by the mixer. Never
   // interrupt it; only unsent automatic choices are subject to the live ceiling.
   private selectionShow(item: Pick<QueueItem, 'selectionShowAt'>) {
@@ -2456,7 +2628,7 @@ class Queue {
     const wav = item.introWav;
     item.introWav = null;
     if (wav) await unlink(wav).catch(() => {});
-    await this.removeUpcomingItem(item, cleanShow ? 'clean show' : closedShow ? 'requests closed' : 'length policy');
+    await this.removeUpcomingItem(item, cleanShow ? 'clean show' : closedShow ? 'requests closed' : 'length policy', { lockHeld: true });
     return true;
   }
 
@@ -2675,9 +2847,21 @@ class Queue {
           successor = this.upcoming[this.upcoming.indexOf(item) + 1] ?? null;
           if (successor && !successor.flow) {
             pairTiming = this.applyPairStamps(item, successor);
+            if (stemBeatsEnabled() && item.track.id && successor.track.id
+              && !cappedExit && boundaryCueSec == null) {
+              try {
+                const proposal = planStemBeatsPair(item.track.id, successor.track.id);
+                if (proposal.outcome === 'ready') logEvent('stemBeats.pairPlanned', {
+                  outgoingId: item.track.id, incomingId: successor.track.id, mode: proposal.tempo.mode,
+                  clipSeconds: proposal.timing.clipFrames / proposal.timing.sampleRate,
+                });
+              } catch (err) {
+                this.log('warn', `Stem Beats pair planning failed: ${(err as Error).message}`);
+              }
+            }
             // Stem-blend seam (feature: stem-blend transitions): with the
             // pair known, try to upgrade this seam to a pre-rendered blend.
-            // Cache-hit-only + deadline-raced inside; null → the plain
+            // Preparation is bounded by the drain clock; null → the plain
             // pair-aware crossfade just stamped above.
             try {
               // The render's window is the ahead-extended clock (time until
@@ -2685,15 +2869,41 @@ class Queue {
               // from the hold decision above: the TTS await between them can
               // run tens of seconds on a slow engine, and a stale window
               // would let the render overrun the drain's hard fallback.
-              // Both trim edges are blend vetoes, for the same reason
-              // outCapped is: the clip is mixed FROM the outgoing tail and the
-              // incoming head, so a cut that lands inside either region makes
-              // the rendered seam describe audio that no longer airs. The
-              // incoming side is the sharper one — a successor's leading blank
-              // is baked into the clip, so the blend would air the very silence
-              // the trim exists to remove.
+              // The incoming trim is a veto because the clip starts from the
+              // successor's untrimmed head. A tail trim is checked against the
+              // actual outgoing splice before extracting windows.
               const inTrim = silenceTrim.resolveSilenceTrim(successor.track);
-              const blend = await this._renderBlend(
+              const remainingSec = this.remainingUntilItemAirs(item);
+              const canRenderStemBeats = !cappedExit && boundaryCueSec == null && inTrim.cueInSec == null;
+              if (stemBeatsEnabled() && !canRenderStemBeats) {
+                const reason = cappedExit || boundaryCueSec != null
+                  ? 'the outgoing track is capped or cut at a show boundary'
+                  : 'the incoming head has a silence trim';
+                this.log('mix', `Stem Beats fallback: ${reason}`);
+              }
+              const pairStillAdjacent = () => {
+                const index = this.upcoming.indexOf(item);
+                return index >= 0 && this.upcoming[index + 1] === successor;
+              };
+              // This is the ahead-of-air pair drain. Bound evidence prep
+              // separately so the render keeps its own runway.
+              const prepBudgetMs = Math.min(20_000, Math.floor(((remainingSec ?? 0) - HARD_DEADLINE_SEC - 35) * 1000));
+              if (canRenderStemBeats && prepBudgetMs > 0 && !this.drainIneligible(successor)) {
+                await prepareStemPairEvidence([item.track, successor.track], Date.now() + prepBudgetMs,
+                  pairStillAdjacent, (kind, message) => this.log(kind, message));
+              }
+              const beats = canRenderStemBeats && pairStillAdjacent()
+                ? await this._renderStemBeats(item.track, successor.track, this.remainingUntilItemAirs(item),
+                  (kind, message) => this.log(kind, message), {
+                    occurrence: JSON.stringify([item.track.id, item.queuedAt, successor.track.id, successor.queuedAt]),
+                    pairStillAdjacent,
+                    outTrimEndSec: trim.cueOutSec,
+                    outCueInSec: Math.max(item.stemSeam ? item.stemCueInSec ?? 0 : 0, trim.cueInSec ?? 0),
+                  })
+                : null;
+              // Stem Beats is the first New Style attempt; Regular Stem Blend
+              // keeps its own eligibility and runs independently on a miss.
+              const blend = beats ?? (pairStillAdjacent() ? await this._renderBlend(
                 item.track, successor.track, this.remainingUntilItemAirs(item), {
                   // A boundary cut is a capped exit as far as the blend is
                   // concerned — same veto, same reason: the clip describes a
@@ -2701,9 +2911,12 @@ class Queue {
                   outCapped: cappedExit || boundaryCueSec != null,
                   outTrimEndSec: trim.cueOutSec,
                   inHeadTrimmed: inTrim.cueInSec != null,
+                  pairStillAdjacent,
+                  log: message => this.log('mix', message),
                 },
-              );
-              if (blend && this.upcoming.includes(item) && this.upcoming.includes(successor) && !this.drainIneligible(successor)) {
+              ) : null);
+              if (blend && item.track.id && successor.track.id
+                && pairStillAdjacent() && !this.drainIneligible(successor)) {
                 const previousBlend = item.stemBlend;
                 // A recovered proposal already stripped this track's exit.
                 // Keep the FIRST snapshot across re-renders; legacy proposals
@@ -2723,14 +2936,17 @@ class Queue {
                 delete item.track.loop;
                 delete item.track.loopBar;
                 item.track.crossSec = stemBlend.CLIP_SEAM_CROSS_SEC;
-                item.stemBlend = { ...blend, originalExit: originalExit ? Object.fromEntries(
+                item.stemBlend = { ...blend, kind: beats ? 'stem-beats' : 'stem-blend',
+                  mode: regularStemWorkingMode() ? 'new-style' : 'legacy',
+                  incomingTrackId: successor.track.id, originalExit: originalExit ? Object.fromEntries(
                   STEM_BLEND_EXIT_KEYS.filter(key => key in originalExit)
                     .map(key => [key, originalExit[key]]),
                 ) : undefined };
                 item.cueOutSec = blend.outCueSec;
                 successor.stemSeam = true;
                 successor.stemCueInSec = blend.inCueSec;
-                this.log('mix', `stem blend armed: ${item.track.title} ✕ ${successor.track.title} (cut ${blend.outCueSec}s, cue-in ${blend.inCueSec}s, clip ${blend.clipSec}s)`);
+                const label = beats ? 'Stem Beats' : 'Stem Blend';
+                this.log('mix', `${label} armed: ${item.track.title} ✕ ${successor.track.title} (cut ${blend.outCueSec}s, cue-in ${blend.inCueSec}s, clip ${blend.clipSec}s)`);
                 if (previousBlend && previousBlend.clipPath !== blend.clipPath) {
                   await unlink(previousBlend.clipPath).catch(() => {});
                 }
@@ -3298,6 +3514,18 @@ class Queue {
         releaseSleeveNoteUse(sleeveClaimUseId);
         return { accepted: false, deferred: false, completed: Promise.resolve(false) };
       }
+      // An operator's press placed before a queued track (placed-line.ts):
+      // the clip waits there instead of airing, and none of the timing below
+      // applies to it.
+      const placing = currentPlacement();
+      if (placing) {
+        const placed = await this.placeLines(placing, [{
+          kind, text: safeText, persona, meta, wavPath,
+          gainDb: clip ? 0 : voiceGainDb(kind, persona), sfx: selectedSfx,
+          noClockClaim: noClockClaim || verbatim,
+        }]);
+        return { accepted: placed, deferred: true, completed: Promise.resolve(placed) };
+      }
       const show = settings.resolveActiveShow();
       const pauseTalk = wantsPauseTalk({
         enabled: show?.pauseTalk === true,
@@ -3429,6 +3657,12 @@ class Queue {
     if (this._overlayBoundary) this._overlayBoundary.speech = true;
     try {
       const safeText = normalizeForDisplay(text);
+      this._speechForecasts.set(q.voiceId, {
+        voiceId: q.voiceId,
+        expectedAt: new Date(Date.now() + q.estimatedAirInMs).toISOString(),
+        durationMs: q.clipMs,
+        text: safeText,
+      });
       notifyQueued({
         voiceId: q.voiceId,
         kind,
@@ -3444,11 +3678,26 @@ class Queue {
     }
   }
 
+  deskSpeechStatus() {
+    const now = Date.now();
+    for (const [voiceId, forecast] of this._speechForecasts) {
+      if (Date.parse(forecast.expectedAt) + forecast.durationMs + 90_000 < now) this._speechForecasts.delete(voiceId);
+    }
+    return {
+      speechForecasts: [...this._speechForecasts.values()],
+      speechPreparing: this._talkInFlight > 0,
+      preparedSpeech: this._speechForecasts.size > 0
+        || this._pendingVoice?.clips.some(clip => existsSync(clip.wavPath)) === true
+        || [this.current, ...this.upcoming].some(item => !!item && !item.introAired && !!item.introWav && existsSync(item.introWav)),
+    };
+  }
+
   async onSpoken(handoff: VoiceHandoff, {
     kind, channel, text, meta = {}, persona = null, logText = null, legacy = true,
     settlesHandoff = true, track: _track = null, sleeveClaimUseId = null,
   }: SegmentDesc): Promise<boolean> {
     const airedAt = await handoff.aired;
+    this._speechForecasts.delete(handoff.voiceId);
     try { notebookAir(meta, handoff.voiceId, airedAt); }
     catch (error) { this.log('error', `Notebook air commit failed: ${(error as Error).message}`); }
     try {
@@ -3554,6 +3803,21 @@ class Queue {
     if (!rendered.length || (lines.some(line => notebookVoiceId(line.meta)) && rendered.length !== lines.length)
       || (hostSpeech && !session.isHostSpeechCurrent(hostSpeech))) return rejectExchange();
 
+    // Placed before a queued track (placed-line.ts): every line waits there,
+    // in order, as one press.
+    const placing = currentPlacement();
+    if (placing) {
+      const placed = await this.placeLines(placing, rendered.map(l => {
+        const seg = exchangeSegment(l, kind);
+        return {
+          kind, text: l.text, persona: l.persona, meta: seg.meta, wavPath: l.wavPath,
+          gainDb: voiceGainDb(kind, l.persona), logText: seg.logText, legacy: seg.legacy, noClockClaim: false,
+        };
+      }));
+      return { accepted: placed };
+    }
+    // Deferred as one segment, not as N: the exchange keeps its order and its
+    // all-or-nothing rendering, and the boundary hears the whole conversation.
     if (currentTalkAir() === 'next-track') {
       const held = this.holdForNextTrack(kind, rendered.map((line, index) => ({
         text: line.text,
@@ -4449,32 +4713,67 @@ class Queue {
     }
   }
 
-  // The voice drops placed before this track (voice-drop.ts), now it is on
-  // air: each through the voice chain in turn, verbatim, with no TTS trim, and
-  // the operator's line beside each as it airs. Same channel rule as a link.
+  // The voice drops and placed lines before this track (voice-drop.ts,
+  // placed-line.ts), now it is on air: each through the voice chain in turn,
+  // with the operator's line beside the first clip of each press as it airs. A
+  // drop is the clip itself, verbatim, gain 0, on the link's channel. A line
+  // airs as the queue would have aired it at the press (its kind's channel,
+  // its gain, its words and meta, so a styled line joins the DJ's memory now
+  // and a raw one stays verbatim), with its sound effect under it, unless it
+  // went stale while it waited (placed-line.ts placedLineStale: the part of
+  // the day, the session or the host it was written in has passed): then the
+  // whole press is dropped, as a held ident is.
   private async airPlacedDrops(item: QueueItem, { overBed }: { overBed: boolean }) {
     item.introAired = true;
     this.persist();
-    const channel = voiceChannelFor('dj-speak', { overBed });
-    const targetFile = channel === 'intro' ? config.liquidsoap.introFile : config.liquidsoap.sayFile;
+    const liveDaypart = getClockContext().spokenDaypart;
+    const liveSessionId = session.getSession()?.id ?? null;
+    const skipped = new Set<string>();
     for (const drop of item.drops ?? []) {
+      const line = drop.line;
+      const what = line ? 'A line' : 'A voice drop';
+      if (skipped.has(drop.id)) continue;
       if (!existsSync(drop.wavPath)) {
-        this.log('error', `A voice drop placed before "${item.track?.title}" lost its file, so it did not air`);
+        this.log('error', `${what} placed before "${item.track?.title}" lost its file, so it did not air`);
         continue;
       }
-      const text = dropBoothText(drop.durationSec);
-      const seg: SegmentDesc = {
-        kind: 'dj-speak',
-        channel,
-        text,
-        meta: { ...VERBATIM_META, [OPERATOR_PRESS_META]: { action: 'drop', ...(drop.by ? { by: drop.by } : {}) } },
-        persona: null,
-      };
+      const stale = line
+        ? placedLineStale(line, { daypart: liveDaypart, sessionId: liveSessionId, hostCurrent: session.isHostSpeechCurrent(line.hostSpeech) })
+        : null;
+      if (stale) {
+        // The whole press goes: half an exchange is not a line.
+        skipped.add(drop.id);
+        this.log('scheduler', `${what} placed before "${item.track?.title}" did not air: ${stale}`);
+        continue;
+      }
+      const kind = line ? line.kind : 'dj-speak';
+      const channel = voiceChannelFor(kind, { overBed });
+      const targetFile = channel === 'intro' ? config.liquidsoap.introFile : config.liquidsoap.sayFile;
+      const text = line ? line.text : dropBoothText(drop.durationSec);
+      const seg: SegmentDesc = line
+        ? {
+            kind, channel, text, meta: line.meta, persona: (line.persona as Persona | null) ?? null,
+            ...(line.logText ? { logText: line.logText } : {}),
+            ...(line.legacy === false ? { legacy: false } : {}),
+          }
+        : {
+            kind,
+            channel,
+            text,
+            meta: { ...VERBATIM_META, [OPERATOR_PRESS_META]: { action: 'drop', ...(drop.by ? { by: drop.by } : {}) } },
+            persona: null,
+          };
       try {
-        const handoff = await this._airVoice(targetFile, drop.wavPath, text, 0, { onQueued: q => this.onQueued(q, seg) });
+        const handoff = await this._airVoice(targetFile, drop.wavPath, text, line ? line.gainDb : 0, { onQueued: q => this.onQueued(q, seg) });
         void this.onSpoken(handoff, seg);
+        // Not awaited, as the say route's own effect never was: the next clip
+        // does not wait on it, and its failure is not the line's.
+        if (line?.sfx) {
+          void this.playSfx(line.sfx, { underVoice: true })
+            .catch(err => this.log('error', `Sound effect under a placed line failed: ${(err as Error).message}`));
+        }
       } catch (err) {
-        this.log('error', `Air voice drop failed: ${(err as Error).message}`);
+        this.log('error', `Air ${line ? 'placed line' : 'voice drop'} failed: ${(err as Error).message}`);
       }
     }
   }
@@ -4498,11 +4797,11 @@ class Queue {
 
   // The change into `item` is the operator's: its link goes, before or after
   // its render, so the host never talks there (voice-drop.ts).
-  private yieldLinkTo(item: QueueItem, cause: 'drop' | 'mic') {
+  private yieldLinkTo(item: QueueItem, cause: 'drop' | 'line' | 'mic') {
     if (!item.introScript && !item.introWav) return;
     const wav = this.clearLink(item);
     if (wav) void unlink(wav).catch(() => {});
-    const taker = cause === 'mic' ? 'live mic' : 'voice drop';
+    const taker = { mic: 'live mic', drop: 'voice drop', line: 'placed line' }[cause];
     this.log('link-skip', `Dropped the link before "${item.track?.title}" — the operator's ${taker} takes that change`);
   }
 
@@ -4657,34 +4956,116 @@ class Queue {
     }
   }
 
-  /** Places a voice drop before the queued row `qid` (voice-drop.ts). A row
-   *  whose change has started can't take one. Under the drain's sender lock,
-   *  so a bed is never being sized for the row while its drops change. */
-  async placeDrop(qid: string, drop: PlacedDrop): Promise<
+  /** Places a voice drop before the queued row `qid` (voice-drop.ts). */
+  placeDrop(qid: string, drop: PlacedDrop) {
+    return this.placeVoice(qid, [drop]);
+  }
+
+  /** Why nothing can be placed before the row `qid` now, or null when it can.
+   *  A read ahead of the work, so a route refuses before a model or a voice
+   *  runs; placeVoice asks again under the lock. */
+  placeRefusalFor(qid: string): 'not-queued' | 'airing' | null {
+    return placementRefusal(this.upcoming.find(i => this.qidOf(i) === qid));
+  }
+
+  /** Places drops or a placed line's clips before the queued row `qid`, after
+   *  any already there. A row whose change has started can't take one. Under
+   *  the drain's sender lock, so a bed is never being sized for the row while
+   *  its drops change. */
+  async placeVoice(qid: string, placing: PlacedDrop[]): Promise<
     | { ok: true; item: QueueItem }
-    | { ok: false; reason: 'not-queued' | 'airing' | 'break-armed' | 'mixer-busy' }
+    | { ok: false; reason: PlaceRefusal }
   > {
     const outcome = await this.withSenderLock(async () => {
       const item = this.upcoming.find(i => this.qidOf(i) === qid);
       const refused = placementRefusal(item);
       if (refused || !item) return { ok: false as const, reason: refused ?? 'not-queued' as const };
-      const drops = [...(item.drops ?? []), drop];
+      const drops = [...(item.drops ?? []), ...placing];
       const refit = await this.refitBedForDrops(item, drops);
       if (refit !== 'ok') return { ok: false as const, reason: refit };
       // The refit awaited the mixer; the row may have left meanwhile.
       if (!this.upcoming.includes(item)) return { ok: false as const, reason: 'not-queued' as const };
-      this.yieldLinkTo(item, 'drop');
-      item.drops = [...(item.drops ?? []), drop];
-      this.log('scheduler', `operator placed a voice drop before "${item.track?.title}"`);
+      const line = placing[0]?.line;
+      this.yieldLinkTo(item, line ? 'line' : 'drop');
+      item.drops = [...(item.drops ?? []), ...placing];
+      this.log('scheduler', line
+        ? `operator placed a ${placedPressLabel(line)} before "${item.track?.title}": ${placing.map(d => `"${normalizeForDisplay(d.line?.logText ?? d.line?.text ?? '')}"`).join(' / ')}`
+        : `operator placed a voice drop before "${item.track?.title}"`);
       this.persist();
       return { ok: true as const, item };
     });
     return outcome === 'mixer-busy' ? { ok: false, reason: 'mixer-busy' } : outcome;
   }
 
+  // The words of an operator's press, rendered inside withPlacement()
+  // (placed-line.ts), placed before its row instead of aired. Each clip is
+  // copied into PLACED_DIR, where the hourly voice sweep never reaches and
+  // the placed-drop sweep keeps whatever a queued row holds. A second offer
+  // inside one press joins the first under its id, and never one that was
+  // refused. Records the outcome on the scope; true when placed.
+  private async placeLines(
+    placing: PlacementScope,
+    lines: {
+      kind: string; text: string; persona: { id?: string; name?: string } | null; meta: Record<string, unknown>;
+      wavPath: string; gainDb: number; sfx?: string | null; logText?: string | null; legacy?: boolean; noClockClaim: boolean;
+    }[],
+  ): Promise<boolean> {
+    if (placing.outcome && !placing.outcome.ok) return false;
+    const press = claimOperatorPress();
+    const liveDaypart = stationIdDaypartStamp(getClockContext().spokenDaypart, speakClockAllowed());
+    // The session and host it is written under: at its change a roll or a
+    // host change drops it (placed-line.ts placedLineStale).
+    const sessionId = session.getSession()?.id ?? null;
+    const hostSpeech = session.captureHostSpeech();
+    const copies: string[] = [];
+    try {
+      await mkdir(PLACED_DIR, { recursive: true });
+      const drops: PlacedDrop[] = [];
+      for (const [n, l] of lines.entries()) {
+        const wavPath = `${PLACED_DIR}/drop-${randomBytes(6).toString('hex')}.wav`;
+        await copyFile(l.wavPath, wavPath);
+        copies.push(wavPath);
+        const by = (press[OPERATOR_PRESS_META] as { by?: string } | undefined)?.by;
+        // The press's sfx rides its first clip; a segment's own sfx its clip.
+        const sfx = l.sfx || (n === 0 && !placing.outcome ? placing.sfx : null) || null;
+        const line: PlacedLine = {
+          press: placing.press,
+          kind: l.kind,
+          text: l.text,
+          ...(l.logText ? { logText: l.logText } : {}),
+          persona: l.persona ? { ...(l.persona.id ? { id: l.persona.id } : {}), ...(l.persona.name ? { name: l.persona.name } : {}) } : null,
+          meta: n === 0 ? { ...l.meta, ...press } : l.meta,
+          gainDb: l.gainDb,
+          ...(l.legacy === false ? { legacy: false } : {}),
+          ...(sfx ? { sfx } : {}),
+          daypart: l.noClockClaim ? null : liveDaypart,
+          sessionId,
+          hostSpeech,
+        };
+        drops.push({
+          id: placing.id, wavPath, durationSec: clipDurationMs(wavPath, l.text) / 1000,
+          ...(by ? { by } : {}), line,
+        });
+      }
+      const placed = await this.placeVoice(placing.before, drops);
+      if (!placed.ok) {
+        for (const f of copies) void unlink(f).catch(() => {});
+        placing.outcome = { ok: false, reason: placed.reason };
+        return false;
+      }
+      const sec = drops.reduce((sum, d) => sum + d.durationSec, 0) + (placing.outcome?.ok ? placing.outcome.durationSec : 0);
+      placing.outcome = { ok: true, durationSec: Math.round(sec * 10) / 10 };
+      return true;
+    } catch (err) {
+      for (const f of copies) void unlink(f).catch(() => {});
+      this.log('error', `Placing a line failed: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
   /** Takes a placed drop out of the queue and deletes its file. Under the
    *  sender lock, as placing one is. */
-  async removeDrop(id: string): Promise<{ ok: true } | { ok: false; reason: 'not-queued' | 'airing' | 'break-armed' | 'mixer-busy' }> {
+  async removeDrop(id: string): Promise<{ ok: true } | { ok: false; reason: PlaceRefusal }> {
     const holder = () => this.upcoming.find(i => i.drops?.some(d => d.id === id));
     const outcome = await this.withSenderLock(async () => {
       const item = holder();
@@ -4700,11 +5081,12 @@ class Queue {
       const now = holder();
       if (!now) return { ok: false as const, reason: 'not-queued' as const };
       if (now.introAired) return { ok: false as const, reason: 'airing' as const };
-      const drop = now.drops!.find(d => d.id === id)!;
+      // A placed line can be several clips (an exchange) under one id.
+      const gone = now.drops!.filter(d => d.id === id);
       now.drops = now.drops!.filter(d => d.id !== id);
       if (!now.drops.length) delete now.drops;
-      void unlink(drop.wavPath).catch(() => {});
-      this.log('scheduler', `operator removed a voice drop before "${now.track?.title}"`);
+      for (const d of gone) void unlink(d.wavPath).catch(() => {});
+      this.log('scheduler', `operator removed a placed ${gone[0]?.line ? 'line' : 'voice drop'} before "${now.track?.title}"`);
       this.persist();
       return { ok: true as const };
     });
@@ -4746,7 +5128,10 @@ class Queue {
     for (const { from, to } of fates) {
       const drops = from.drops ?? [];
       delete from.drops;
-      const what = `voice drop${drops.length > 1 ? 's' : ''} before "${from.track?.title}"`;
+      // A press of placed lines is one entry, however many clips it holds.
+      const n = new Set(drops.map(d => d.id)).size;
+      const noun = drops.every(d => d.line) ? 'placed line' : drops.some(d => d.line) ? 'placed voice item' : 'voice drop';
+      const what = `${noun}${n > 1 ? 's' : ''} before "${from.track?.title}"`;
       if (to) {
         incoming.set(to, [...(incoming.get(to) ?? []), ...drops]);
         this.log('scheduler', `${what} now before "${to.track?.title}"`);
@@ -4758,7 +5143,7 @@ class Queue {
         : `${what} removed with it`);
     }
     for (const [to, drops] of incoming) {
-      this.yieldLinkTo(to, 'drop');
+      this.yieldLinkTo(to, drops.every(d => d.line) ? 'line' : 'drop');
       to.drops = [...drops, ...(to.drops ?? [])];
       // Drops passed onto a row whose bed is already in the mixer: a bed sized
       // for its link may be too short for them. The removal may itself hold
@@ -5106,7 +5491,7 @@ class Queue {
       const endedAt = new Date().toISOString();
       // The idle-pause bookkeeping (#2403) only shifts the live clock; a
       // history row keeps the raw air time and nothing else.
-      const { pausedMs: _pausedMs, pausedAt: _pausedAt, ...played } = this.current;
+      const { pausedMs: _pausedMs, pausedAt: _pausedAt, heardDelayMs: _heardDelayMs, ...played } = this.current;
       this.history.unshift({ ...played, endedAt });
       this.history = this.history.slice(0, 50);
       // Append to the rolling 24h sidecar used by the picker's recents window.
@@ -5251,9 +5636,18 @@ class Queue {
     // two songs does to it. An entry gesture stranded by a jingle is noted as
     // a drop here, the one strip that happens in the mixer rather than the drain.
     const prevStartedMs = outgoingPrev?.startedAt ? Date.parse(outgoingPrev.startedAt) : NaN;
-    const seam = seamRecordAtPlay(outgoingPrev, this.current, interposedSince(prevStartedMs));
+    const interposed = interposedSince(prevStartedMs);
+    const seam = seamRecordAtPlay(outgoingPrev, this.current, interposed);
     for (const k of seam.stranded) this.noteDrop(this.current.track, k, 'jingle-seam');
     this._airedSeam = { item: this.current, label: seam.label };
+    // After a between-tracks jingle the track is heard a tail and a jingle
+    // after its stamp (#2519). With nothing interposed yet, the marker may
+    // still be on its way: look again on the next ticks.
+    this._jingleSeamRecheck = null;
+    if (interposed === 'jingle') this.stampHeardDelay(this.current, outgoingPrev);
+    else if (!interposed && Number.isFinite(prevStartedMs)) {
+      this._jingleSeamRecheck = { item: this.current, outgoing: outgoingPrev, prevStartedMs, ticksLeft: HEARD_RECHECK_TICKS };
+    }
     const transitionAsk = this.current.track.transitionAsk ?? null;
     const transitionDrops = this.current.track.mixDrops?.length ? this.current.track.mixDrops : null;
 
@@ -5271,6 +5665,9 @@ class Queue {
       transition: seam.label,
       transitionAsk,
       transitionDrops,
+      // The operator's ask on this track (#2511), when one rode it; its side
+      // replaced the DJ's ask above. Event only: the plays row keeps the DJ's.
+      ...(this.current.track.operatorAsk ? { transitionOperatorAsk: this.current.track.operatorAsk } : {}),
     });
 
     // Durable play history (library.db `plays`) — backs the admin Library
@@ -5717,7 +6114,11 @@ class Queue {
     if (this.pickerBusy || this.pickGateClosed()) return;
     if (!this.pairDrainActive()) return;
     const rem = this.remainingSecOnAir();
-    if (!shouldDeadlinePick(rem)) return;
+    const leadSec = this.upcoming.length > 0
+      && (stemBeatsEnabled() || regularStemBlendsEnabled())
+      ? STEM_BEATS_PICK_LEAD_SEC
+      : undefined;
+    if (!shouldDeadlinePick(rem, leadSec)) return;
     // Attempt cooldown: the watcher tick re-enters every 1.5s for the whole
     // window, so a FAST-failing pick (LLM host down) would otherwise re-fire
     // dozens of times per window. A success stops matching the conditions
@@ -6033,7 +6434,17 @@ class Queue {
   // `dropCause`: what becomes of the voice drops placed before this row
   // (drop-placement-policy.ts). An operator removal passes them to the next
   // row; a clear passes 'clear': what it removes, it removes.
-  async removeUpcomingItem(item: QueueItem, reason = 'operator', { dropCause = 'operator' }: { dropCause?: DropRemovalCause } = {}): Promise<{ ok: true } | { ok: false; reason: 'not-queued' | 'already-playing' }> {
+  // `lockHeld`: the caller holds the sender lock (an S2 edit), which the
+  // take-back of the rows behind needs; without it the removal takes the lock
+  // for that step itself.
+  //
+  // Removing a SENT row takes every sent row behind it back from the mixer,
+  // last first, for the drain to send again behind their new neighbours
+  // (#2518), as a move does (applyOrder): the row after it was stamped for a
+  // pair that no longer exists, its entry gesture (the DJ's, or an operator
+  // ask, which lapses) judged against the track just removed. A row the mixer
+  // will not give back stops it there and keeps its stamps, logged.
+  async removeUpcomingItem(item: QueueItem, reason = 'operator', { dropCause = 'operator', lockHeld = false }: { dropCause?: DropRemovalCause; lockHeld?: boolean } = {}): Promise<{ ok: true } | { ok: false; reason: 'not-queued' | 'already-playing' }> {
     if (!this.upcoming.includes(item)) return { ok: false, reason: 'not-queued' };
     if (item.flow) {
       const flow = item.flow;
@@ -6055,6 +6466,7 @@ class Queue {
     }
     const trackId = item.track?.id || '';
     await this.discardUnpublishedBlend(item);
+    const wasSent = item.sent === true;
 
     if (item.sent) {
       await this.sentRowsLanded();
@@ -6096,9 +6508,11 @@ class Queue {
     // the successor's stamped head-skip would then cut an intro no clip
     // fronts. Pull the clip and, while the successor is still unsent, clear
     // its seam stamps so it drains with its intrinsic head. A successor
-    // already sent keeps them — its cue_in is annotated and gone, and the
-    // clip still fronts it coherently; only the seam INTO the clip is abrupt
-    // (accepted, as above). Same best-effort rules as the incoming half.
+    // already sent is taken back below with its clip (takeBackForResend) and
+    // drains again; one the mixer will not give back keeps them — its cue_in
+    // is annotated and gone, and the clip still fronts it coherently; only the
+    // seam INTO the clip is abrupt (accepted, as above). Same best-effort
+    // rules as the incoming half.
     if (item.stemBlend) {
       const next = this.upcoming[this.upcoming.indexOf(item) + 1];
       if (next?.stemSeam && next.track?.id) {
@@ -6131,7 +6545,32 @@ class Queue {
     this.settleRemovedDrops(idx !== -1 ? before : [], dropCause);
     this.log('scheduler', `${reason} removed from queue: ${item.track.title} — ${item.track.artist}`);
     this.persist();
+    if (wasSent && idx !== -1) {
+      const behind = this.upcoming.slice(idx).filter(i => i.sent);
+      if (behind.length) {
+        const taken = lockHeld
+          ? await this.resendRowsBehind(behind)
+          : await this.withSenderLock(() => this.resendRowsBehind(behind));
+        if (taken === 'mixer-busy') this.log('error', `the rows behind removed "${item.track?.title}" stay in the mixer with the stamps for their old neighbours: a drain held the mixer`);
+      }
+    }
     return { ok: true };
+  }
+
+  // Take `rows` (sent, in queue order) back for the drain to resend, last
+  // first, so the mixer's FIFO keeps the order: a refusal stops it there, and
+  // the rows ahead of it stay in the mixer as they were. Under the sender lock.
+  private async resendRowsBehind(rows: QueueItem[]): Promise<void> {
+    for (const row of [...rows].reverse()) {
+      if (!this.upcoming.includes(row) || !row.sent) continue;
+      const result = await this.takeBackForResend(row);
+      if (result !== 'ok') {
+        this.log('error', `"${row.track?.title}" stays in the mixer with the stamps for its old neighbour (${result}), and so does every row ahead of it`);
+        break;
+      }
+      this.log('scheduler', `took "${row.track?.title}" back from the mixer to send again behind its new neighbour`);
+    }
+    this.persist();
   }
 
   // Drop the picks the DJ has queued so a change the operator just made applies
@@ -6482,7 +6921,7 @@ class Queue {
       // it: a track that starts meanwhile makes the row behind it the next one,
       // and that one can have left dj_queue for air.
       const wasHead = this.isMixerHead(item);
-      const removed = await this.removeUpcomingItem(item);
+      const removed = await this.removeUpcomingItem(item, 'operator', { lockHeld: true });
       if (!removed.ok) {
         if (removed.reason !== 'already-playing') return { ok: false as const, reason: 'not-queued' as const };
         const head = wasHead || this.isMixerHead(item);
@@ -6521,7 +6960,7 @@ class Queue {
         }
         // Asked before and after the handoff wait, as in removeUpcomingChecked.
         const wasHead = this.isMixerHead(item);
-        const result = await this.removeUpcomingItem(item, 'operator cleared the queue —', { dropCause: 'clear' });
+        const result = await this.removeUpcomingItem(item, 'operator cleared the queue —', { dropCause: 'clear', lockHeld: true });
         if (result.ok) removed++;
         else {
           const head = wasHead || this.isMixerHead(item);
@@ -7138,9 +7577,18 @@ class Queue {
   }
 
   async maybePrepareQueuedBeatGrid(): Promise<void> {
-    if (!wholeBeatGridEnabled() || settings.get().audio.beatGridBackgroundPaused || !(this.upcoming[0] || this.current)) return;
+    if (!wholeBeatGridEnabled() || settings.get().audio.beatGridBackgroundPaused || !(this.upcoming[0] || this.current)) {
+      cancelAnalyzerJobWait('pick-time-grid');
+      return;
+    }
+    const tracks = [this.upcoming[0]?.track, this.current?.track];
+    prioritizeQueuedWholeBeatGrid(tracks);
     const { tagger } = await import('./tagger.js');
-    if (!tagger.running && !settings.get().audio.beatGridBackgroundPaused) await prepareQueuedWholeBeatGrid([this.upcoming[0]?.track, this.current?.track]);
+    if (tagger.running || settings.get().audio.beatGridBackgroundPaused) {
+      cancelAnalyzerJobWait('pick-time-grid');
+      return;
+    }
+    await prepareQueuedWholeBeatGrid(tracks, (kind, message) => this.log(kind, message));
   }
 
   // Poll now-playing.json every 1.5s and dispatch track changes. Each tick also
@@ -7152,6 +7600,7 @@ class Queue {
       this._nowPlayingFresh = true;
       this.onTrackStarted(this._nowPlaying);
       void this.reconcileFlowPlayback();
+      this.recheckJingleSeam();
       // Beds ride the same tick rather than a poller of their own — a bed's
       // start is a track-boundary event like any other, and the 1.5s cadence is
       // already inside the head budget bed-policy sizes the bed with.
@@ -7162,9 +7611,9 @@ class Queue {
       // tick. Drain holds are time-gated, and push() only fires the drain on
       // mutation — the clock advancing past a deadline has to re-trigger it
       // from here (cheap: senderBusy + an immediate hold-break otherwise).
+      void this.maybePrepareQueuedBeatGrid().catch(() => {}); // Optional work stays off the handoff path.
       this.maybeDeadlinePick();
       void this.drainToLiquidsoap();
-      void this.maybePrepareQueuedBeatGrid().catch(() => {}); // Optional work stays off the handoff path.
       // Auto-return (S19) rides this tick rather than a timer of its own: the
       // deadline moves with every press and every queue change, and 1.5s is
       // well inside a clock counted in minutes.
@@ -7175,8 +7624,18 @@ class Queue {
     this.log('scheduler', 'Now-playing watcher started');
   }
 
+  /** Every press placed in the queue, with its words, for the admin
+   *  GET /dj/placed. In queue order, then airing order. */
+  placedRead() {
+    return this.upcoming.flatMap(item => placedPresses(item.drops ?? []).map(p => ({
+      ...p,
+      before: this.qidOf(item),
+      track: { title: item.track?.title ?? null, artist: item.track?.artist ?? null },
+    })));
+  }
+
   snapshot() {
-    const mapItem = (i: QueueItem) => ({
+    const mapItem = (i: QueueItem, previous?: QueueItem | null) => ({
       // The row's own id, which a queue edit addresses (S2). Opaque and per
       // row: a track id is not unique in the queue.
       qid: this.qidOf(i),
@@ -7203,6 +7662,9 @@ class Queue {
       // pair drain, cleared if the clip is pulled with a cancel, so it's
       // definitive, not a prediction; absent = plain crossfade.
       stemSeam: i.stemSeam || undefined,
+      stemBeats: i.stemBlend?.kind === 'stem-beats' || undefined,
+      stemBeatsIn: (i.stemSeam && previous?.stemBlend?.kind === 'stem-beats'
+        && previous.stemBlend.incomingTrackId === i.track.id) || undefined,
     });
     // Running-order timing. `duration` is the playable span in seconds,
     // the same measure as /now-playing's; `airsAt` is the upcoming item's
@@ -7215,25 +7677,36 @@ class Queue {
     return {
       current: this.current
         ? {
-            ...mapItem(this.current),
+            ...mapItem(this.current, this.history[0]),
             // Shift the published on-air start by accumulated/active idle-pause
             // time (#2403) so listener clocks and progress bars count audible
             // playback only, while history retains the original air timestamp.
             startedAt: effectiveStartedAtIso(this.current, nowMs) ?? this.current.startedAt,
+            // When the track was first heard, after a between-tracks jingle
+            // (#2519): the clock anchor every forecast below counts from. It
+            // can sit in the future while the jingle plays, which startedAt
+            // (capped at now) never does. Absent when nothing delayed it.
+            heardAt: (() => {
+              const ms = heardAtMs(this.current, nowMs);
+              return ms == null ? undefined : new Date(ms).toISOString();
+            })(),
             duration: seconds(this.playableSecOf(this.current)),
           }
         : null,
       upcoming: this.upcoming.map((item, n) => ({
-        ...mapItem(item),
+        ...mapItem(item, n === 0 ? this.current : this.upcoming[n - 1]),
         // No edit can move or remove this row (S2): a pause-and-talk break is
         // in the mixer ahead of it (queue-edit-policy.ts breakArmedAhead), so
         // a console disables its controls. Absent otherwise. The row the mixer
         // takes next is not flagged: whether it has left dj_queue is a telnet
         // read, and an edit that meets it answers `committed`.
         locked: queueEdit.breakArmedAhead(item) || undefined,
-        // The operator's voice drops placed before this row (voice-drop.ts),
-        // in airing order. Absent when none.
-        drops: item.drops?.length ? item.drops.map(d => ({ id: d.id, durationSec: d.durationSec })) : undefined,
+        // The operator's voice drops and placed lines before this row
+        // (voice-drop.ts, placed-line.ts), one entry per press in airing
+        // order: `kind` says which. Never a line's words, which have not
+        // aired yet: this read is public, and the admin GET /dj/placed has
+        // them. Absent when none.
+        drops: item.drops?.length ? placedPresses(item.drops).map(p => ({ id: p.id, kind: p.kind, durationSec: p.durationSec })) : undefined,
         duration: seconds(timing[n].durationSec),
         airsAt: timing[n].airsInSec == null
           ? undefined
@@ -7243,10 +7716,16 @@ class Queue {
       // off itself (schemas/transitions.ts seamReadSchema says the same on
       // GET /dj/seam). Absent on a station whose airsAt is the previous end.
       airsAtIs: 'fade-start' as const,
+      // What the on-air track's clock counts from (#2519): 'heard' means a
+      // track after a between-tracks jingle is counted from when it was first
+      // heard (current.heardAt), so airsAt already holds the jingle. A console
+      // that adds a jingle's length itself drops that when it sees this.
+      // Absent on a station from before it.
+      airsAtFrom: 'heard' as const,
       // The revision of the upcoming order (S2, queue-edit-policy.ts): an edit
       // sends the one it read, and a stale one is refused with this order.
       queueRev: this.queueRevision(),
-      history: this.history.map(mapItem),
+      history: this.history.map((item, n) => mapItem(item, this.history[n + 1])),
       // One operator-facing answer for the imminent FINALISED seam. Effect
       // flags live on opposite sides of the pair and remain proposals until
       // the incoming item drains, so derive + gate this here rather than
@@ -7276,6 +7755,7 @@ class Queue {
       nowMs,
       current: this.current,
       currentStartedAtMs: effectiveStartedAtMs(this.current, nowMs),
+      currentHeardAtMs: heardAtMs(this.current, nowMs),
       currentSeamLabel: this.current && this._airedSeam?.item === this.current ? this._airedSeam.label : undefined,
       currentDurationSec: this.current ? this.playableSecOf(this.current) : null,
       upcoming: this.upcoming,
@@ -7285,7 +7765,64 @@ class Queue {
       markers: readSeamMarkers(),
       fadeOutSec: fadePolicy.fadeSecFor(s?.crossfadeDuration),
       fade: this.fadeOnAir(nowMs),
+      takesAsk: this.upcoming.map(i => (!this.askHandedOver(i) ? true : this.askEntryReopened(i) ? 'entry' : false)),
     });
+  }
+
+  // ── The operator's transition ask (#2511; rules in seam-ask-policy.ts) ──
+
+  // Set or clear the operator's ask on one side of an upcoming track the drain
+  // has not reached (asks ahead: usually the row behind the pair the mixer
+  // already holds). Synchronous from the read to the write, so no drain can
+  // reach the track in between: the drain marks a track in _mixApplied before
+  // it reads a flag.
+  askSeam(
+    expectId: string,
+    effect: seamAsk.SeamAskEffect | null,
+    side: 'entry' | 'exit' | undefined,
+    by: string | null,
+  ): { ok: true; item: QueueItem; side: 'entry' | 'exit'; ahead: boolean } | { ok: false; reason: SeamAskRefusal } {
+    const resolvedSide = seamAsk.askSide(effect, side);
+    const target = seamAsk.askTarget(
+      this.upcoming.map(i => ({ id: i.track?.id ?? null, handedOver: this.askHandedOverFor(i, resolvedSide) })),
+      expectId,
+    );
+    // Refused: the first row of that id, so the policy says which refusal.
+    const item = (target.index >= 0 ? this.upcoming[target.index] : this.upcoming.find(i => i.track?.id === expectId)) ?? null;
+    const prevTrack = item ? this.seamPrevOf(item) : null;
+    const prev = prevTrack ? seamAsk.exitAsAsked(prevTrack) : null;
+    const gesture = effect && effect !== 'normal' ? effect : null;
+    const reason = seamAsk.seamAskRefusal({
+      expectId,
+      effect,
+      next: item ? {
+        id: item.track?.id ?? null,
+        sent: item.sent === true,
+        drained: this.askHandedOverFor(item, resolvedSide),
+        stemSeam: item.stemSeam === true,
+      } : null,
+      prev,
+      djMode: settings.getEffectivePersona()?.djMode === true,
+      enabled: gesture ? settings.effectEnabled(gesture) : true,
+      fits: () => !!gesture && !!item && mix.effectAllowedFor(gesture, this.mixAnalysisFor(prevTrack), this.mixAnalysisFor(item.track)),
+      bpm: item ? this.mixAnalysisFor(item.track).bpm : null,
+    });
+    if (reason) return { ok: false, reason };
+    // A lapsed entry ask (the row moved since) goes with this press.
+    const prevId = prevTrack?.id ?? null;
+    // Read before the write: the press replaces the lapsed ask that reopens it.
+    const reopening = resolvedSide === 'entry' && this.askHandedOver(item!);
+    const ask = seamAsk.nextOperatorAsk(seamAsk.standingAsk(item!.track.operatorAsk, prevId), resolvedSide, effect, by, prevId);
+    if (ask) item!.track.operatorAsk = ask;
+    else delete item!.track.operatorAsk;
+    // A press on the entry side answers whatever lapsed there.
+    if (resolvedSide === 'entry') delete item!.track.operatorAskLapsed;
+    // The drain has been here: the next one writes the entry side again.
+    if (reopening) item!.track.askReopened = true;
+    this.persist();
+    const what = effect == null ? 'cleared (back to the DJ\'s)' : effect;
+    this.log('mix', `operator ${resolvedSide} ask ${what} → "${item!.track.title}"`, { by, side: resolvedSide, effect });
+    return { ok: true, item: item!, side: resolvedSide, ahead: target.index > 0 };
   }
 
   // ── Fade out now (S7; rules in fade-policy.ts, the ramp in radio.liq) ──

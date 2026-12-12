@@ -24,17 +24,19 @@
 // (budgetVeto): a pick-time write may take a full cache a bounded way over,
 // for the hourly sweep to evict back down.
 
+import { claimStemCacheGate } from '../music/stem-cache-gate.js';
 import { readFile, rm } from 'node:fs/promises';
 import { config } from '../config.js';
 import * as settings from '../settings.js';
 import * as analyzer from '../music/analyzer.js';
-import { analyzerJobActive, claimAnalyzerJob, releaseAnalyzerJob } from '../music/analyzer-job-slot.js';
+import { analyzerJobActive, analyzerJobWaiting, claimAnalyzerJob, releaseAnalyzerJob } from '../music/analyzer-job-slot.js';
 import * as db from '../music/library-db.js';
 import * as stemCache from '../music/stem-cache.js';
 import { stemStampDecision } from '../music/stem-stamp-policy.js';
 import { bulkPassRunning } from '../music/tagger-lock.js';
 import { quietOnlyEnabled } from '../music/analyze-quiet-pure.js';
 import * as policy from './pick-stems-policy.js';
+import { regularStemWorkingMode, stemsEnabled } from './regular-stem-mode.js';
 
 // The track this module is working on, from the first gate to the last write.
 let claimed: string | null = null;
@@ -59,7 +61,7 @@ export function separationInFlight(): boolean {
 }
 
 function enabled(): boolean {
-  return settings.get()?.transitions?.pickTimeStems === true;
+  return stemsEnabled() && !regularStemWorkingMode() && settings.get()?.transitions?.pickTimeStems === true;
 }
 
 // The tracks whose stem dirs a sweep evicts last (policy.sweepKeepLast), for
@@ -100,9 +102,9 @@ export type PickStemsOutcome =
 function stationFacts(opts: PickStemsOpts): policy.PickStemsStation {
   const s = settings.get();
   return {
-    enabled: s?.transitions?.pickTimeStems === true,
-    stemBlends: s?.transitions?.stemBlends === true,
-    stemCache: s?.audio?.stemCache === true,
+    enabled: enabled(),
+    stemBlends: stemsEnabled() && !regularStemWorkingMode() && s?.transitions?.stemBlends === true,
+    stemCache: stemsEnabled() && !regularStemWorkingMode() && s?.audio?.stemCache === true,
     pairDrainActive: opts.pairDrainActive,
     held: opts.held,
     quietOnly: quietOnlyEnabled(process.env.ANALYZE_QUIET_ONLY, s?.audio),
@@ -112,7 +114,8 @@ function stationFacts(opts: PickStemsOpts): policy.PickStemsStation {
 // Settings first, then the pidfile read: a station with this off reads nothing.
 function gate(opts: PickStemsOpts, inFlight: boolean): policy.PickStemsVeto | null {
   return policy.stationVeto(stationFacts(opts))
-    ?? policy.busyVeto({ bulkPassRunning: bulkPassRunning(), inFlight, beatGridInFlight: analyzerJobActive('beat-grid') });
+    ?? policy.busyVeto({ bulkPassRunning: bulkPassRunning(), inFlight,
+      beatGridInFlight: analyzerJobActive('beat-grid') || analyzerJobActive('pick-time-grid') || analyzerJobWaiting('pick-time-grid') });
 }
 
 // Never rejects: the drain calls this with `void`.
@@ -152,7 +155,13 @@ async function attempt(
     // Claimed before the first await, so a second call can't pass the gate too.
     claimed = id;
     try {
-      return await separate(id, title, opts);
+      const release = claimStemCacheGate();
+      if (!release) return { ran: false, veto: 'in-flight' };
+      try {
+        return await separate(id, title, opts);
+      } finally {
+        release();
+      }
     } finally {
       claimed = null;
     }
@@ -224,7 +233,10 @@ async function separate(id: string, title: string, opts: PickStemsOpts): Promise
     const again = gate(opts, false);
     if (again) return veto(again);
 
-    if (!claimAnalyzerJob('pick-time-stems')) return veto(analyzerJobActive('beat-grid') ? 'beat-grid' : 'in-flight');
+    if (!claimAnalyzerJob('pick-time-stems')) {
+      return veto(analyzerJobActive('beat-grid') || analyzerJobActive('pick-time-grid') || analyzerJobWaiting('pick-time-grid')
+        ? 'beat-grid' : 'in-flight');
+    }
     let before: Awaited<ReturnType<typeof stemCache.beginTrackWrite>>;
     try {
       before = await stemCache.beginTrackWrite(id);

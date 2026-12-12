@@ -25,6 +25,7 @@ import { cn } from '../../lib/cn';
 import { fieldAria } from '../../lib/form';
 import ArchivesPanel from './ArchivesPanel';
 import BackupPanel from './BackupPanel';
+import StemCacheCleanupPanel from './StemCacheCleanupPanel';
 import OrphanStemsPanel from './OrphanStemsPanel';
 import {
   SETTINGS_AAC_BITRATES,
@@ -157,6 +158,7 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
   // a read that reflects it (see the hydration effect).
   const [pendingSwapRead, setPendingSwapRead] = useState<PendingCommittedRead | null>(null);
   const [pendingRestart, setPendingRestart] = useState(false);
+  const [confirmNewStyleCache, setConfirmNewStyleCache] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const [activeSection, setActiveSection] = useState<SectionId>('station');
@@ -387,6 +389,8 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
   // first. An unchanged budget (even one already under the cache) and a
   // raised one save straight through.
   const stemBudgetCut = form
+    && form.transitions.stemsEnabled
+    && form.transitions.stemsStyle === 'legacy'
     && formBaselineRef.current
     && Number(form.transitions.stemCacheGb) < Number(formBaselineRef.current.transitions.stemCacheGb)
     ? stemBudgetImpact(stemUsage, Number(form.transitions.stemCacheGb))
@@ -762,39 +766,98 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
           <>
             <SectionHeader
               eyebrow="stems"
-              title="The Demucs side of the station."
-              sub="The stem cache, the rendered-blend seam, and what happens to cached dirs when their track leaves the library. Everything here applies live; no mixer restart."
+              title="Choose how the station uses stems."
+              sub="Turn stems on or off, then choose the upstream Legacy behavior or the opt-in New Style transitions."
               metrics={[
-                { n: data?.values?.audio?.stemCache ? 'on' : 'off', l: 'stem cache', accent: data?.values?.audio?.stemCache === true },
+                { n: form?.transitions.stemsEnabled ? (form.transitions.stemsStyle === 'new-style' ? 'new style' : 'legacy') : 'off', l: 'stems', accent: form?.transitions.stemsEnabled === true },
               ]}
             />
 
             {form && (
-              <Card title="Stem transitions" sub="pair-aware scheduling + rendered blends">
+              <Card title="Stems" sub="The first switch controls the feature; the second chooses its behavior.">
                 <div className="grid gap-3">
                   <div className="field">
-                    <Label>Pair-aware transitions</Label>
+                    <Label>Stems</Label>
                     <div className="flex items-center gap-2">
                       <Seg
-                        options={[
-                          { id: 'on', label: 'On' },
-                          { id: 'off', label: 'Off' },
-                        ]}
-                        value={form.transitions.pairDrain ? 'on' : 'off'}
-                        onChange={id =>
-                          setForm(f =>
-                            f ? { ...f, transitions: { ...f.transitions, pairDrain: id === 'on' } } : f,
-                          )
-                        }
+                        options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                        value={form.transitions.stemsEnabled ? 'on' : 'off'}
+                        onChange={id => setForm(f => f ? {
+                          ...f,
+                          transitions: { ...f.transitions, stemsEnabled: id === 'on' },
+                        } : f)}
                       />
                     </div>
-                    <div className="field-hint">
-                      Holds each pick until its successor is known, so DJ-mode crossfades are
-                      sized for the actual pair instead of a blind default. Off reverts to the
-                      historical eager hand-off. Applies live; no restart.
-                    </div>
+                    <div className="field-hint">Off disables stem preparation and stem transitions. Your selected mode and its settings are kept.</div>
                   </div>
 
+                  <div className="field">
+                    <Label>Legacy / New Style</Label>
+                    <div className="flex items-center gap-2">
+                      <Seg
+                        options={[{ id: 'legacy', label: 'Legacy' }, { id: 'new-style', label: 'New Style' }]}
+                        value={form.transitions.stemsStyle}
+                        onChange={id => setForm(f => f ? {
+                          ...f,
+                          transitions: { ...f.transitions, stemsStyle: id as 'legacy' | 'new-style' },
+                        } : f)}
+                      />
+                    </div>
+                    <div className="field-hint">Legacy keeps the upstream options below. New Style uses shared Beat This grids for Stem Blend and Stem Beats.</div>
+                  </div>
+
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
+                    <div className="field">
+                      <Label>Stem Blend</Label>
+                      <div className="flex items-center gap-2">
+                        <Seg
+                          options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                          value={form.transitions.newStyleStemBlends ? 'on' : 'off'}
+                          onChange={id => setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, newStyleStemBlends: id === 'on' },
+                          } : f)}
+                        />
+                      </div>
+                      <div className="field-hint">Blends instruments across compatible tracks using shared Beat This grids. When both options are on, Stem Beats gets the first attempt.</div>
+                    </div>
+                  )}
+
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
+                    <div className="field">
+                      <Label>Stem Beats</Label>
+                      <div className="flex items-center gap-2">
+                        <Seg
+                          options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                          value={form.transitions.newStyleStemBeats ? 'on' : 'off'}
+                          onChange={id => setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, newStyleStemBeats: id === 'on' },
+                          } : f)}
+                        />
+                      </div>
+                      <div className="field-hint">Uses compatible prepared tracks for beat-matched transitions. Enable Beat This grids separately in Library Tagging; the grid scan and refresh controls are there.</div>
+                    </div>
+                  )}
+
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'new-style' && (
+                    <div className="field">
+                      <Label>Cache New Style Stems</Label>
+                      <Seg
+                        options={[{ id: 'on', label: 'On' }, { id: 'off', label: 'Off' }]}
+                        value={form.transitions.cacheNewStyleStems ? 'on' : 'off'}
+                        onChange={id => {
+                          if (id === 'on' && !form.transitions.cacheNewStyleStems) setConfirmNewStyleCache(true);
+                          if (id === 'off') setForm(f => f ? {
+                            ...f,
+                            transitions: { ...f.transitions, cacheNewStyleStems: false },
+                          } : f);
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {form.transitions.stemsEnabled && form.transitions.stemsStyle === 'legacy' && <>
                   <div className="field">
                     <Label>Stem cache</Label>
                     <div className="flex items-center gap-2">
@@ -960,13 +1023,19 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
                       </div>
                     )}
                   </div>
+                  </>}
                 </div>
               </Card>
             )}
 
-            <OrphanStemsPanel />
+            {form && <StemCacheCleanupPanel
+              key={form.transitions.stemsStyle}
+              style={form.transitions.stemsStyle}
+              savedStyle={formBaselineRef.current?.transitions.stemsStyle}
+            />}
+            {form?.transitions.stemsEnabled && form.transitions.stemsStyle === 'legacy' && <OrphanStemsPanel />}
             <SaveBar
-              note="Stem cache, budget and blend settings apply to the next pick — no restart."
+              note="Mode and stem settings apply to future picks and preparation."
               busy={busy}
               onSave={saveStemsGuarded}
               saveLabel="Save stems"
@@ -1993,6 +2062,18 @@ export default function SettingsPanel({ hosted = false }: { hosted?: boolean }) 
         </SectionChromeProvider>
       </div>
 
+      <V3AlertDialog
+        open={confirmNewStyleCache}
+        onOpenChange={setConfirmNewStyleCache}
+        title="Cache New Style Stems?"
+        description="New Style Stems works with the cache off. Turning it on saves extracted stems for reuse, which can speed up future transitions and uses disk space."
+        confirmLabel="Enable cache"
+        cancelLabel="Keep cache off"
+        onConfirm={() => setForm(f => f ? {
+          ...f,
+          transitions: { ...f.transitions, cacheNewStyleStems: true },
+        } : f)}
+      />
       <V3AlertDialog
         open={confirmStemBudget}
         onOpenChange={setConfirmStemBudget}

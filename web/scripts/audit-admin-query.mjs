@@ -96,6 +96,11 @@ const defaultOwnershipRegistry = [
     consumers: [{ file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
   },
   {
+    file: 'dash/queries.ts', function: 'fetchSeam',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/dj/seam', signal: 'signal' }],
+    consumers: [{ file: 'dash/SeamCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+  },
+  {
     file: 'dash/queries.ts', function: 'fetchSteer',
     reads: [{ callee: 'adminJson', method: 'GET', path: '/steer', signal: 'signal' }],
     consumers: [
@@ -133,6 +138,7 @@ const defaultOwnershipRegistry = [
     reads: [{ callee: 'adminJson', method: 'GET', path: '/playlists/${}', signal: 'signal' }],
     consumers: [
       { file: 'PlaylistBuilderPanel.tsx', owner: 'fetchQuery', property: 'queryFn', count: 2 },
+      { file: 'StemBeatsCueReadyList.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
     ],
   },
   {
@@ -149,6 +155,11 @@ const defaultOwnershipRegistry = [
       { file: 'themes-queries.ts', owner: 'useAdminQuery', property: 'request', count: 1 },
       { file: 'themes-queries.ts', owner: 'fetchQuery', property: 'queryFn', count: 1 },
     ],
+  },
+  {
+    file: 'library/queries.ts', function: 'fetchTrackPeaks',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/library/track/${}/peaks?n=${}', signal: 'signal' }],
+    consumers: [{ file: 'library/PreviewControls.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
   },
 ];
 

@@ -160,6 +160,11 @@ export interface NowPlayingResponse {
 }
 
 export interface QueueEntry {
+  /** The row's own id (S2), which a queue edit addresses: a track id is not
+   *  unique in the queue. Absent on an older controller. */
+  qid?: string;
+  /** Who chose it: 'ai', 'request', 'operator'. */
+  source?: string;
   title?: string;
   artist?: string;
   album?: string;
@@ -170,6 +175,10 @@ export interface QueueEntry {
   t?: string;
   /** When the track started airing; set once it reaches the air. */
   startedAt?: string;
+  /** The on-air row only: when it was first heard, after a between-tracks
+   *  jingle (#2519). Can sit in the future while the jingle plays. Absent when
+   *  nothing delayed it, and on an older controller. */
+  heardAt?: string;
   endedAt?: string;
   /** When it joined the queue — earlier than it aired, often by minutes. */
   queuedAt?: string;
@@ -180,6 +189,10 @@ export interface QueueEntry {
    *  not a prediction (#1257). */
   stemSeam?: boolean;
   flow?: { id: string; label: string; index: number; size: number };
+  /** A rendered Stem Beats clip follows this track. */
+  stemBeats?: boolean;
+  /** This track arrives via a rendered Stem Beats clip. */
+  stemBeatsIn?: boolean;
   /** The operator block this row was queued as part of (#1622 FR 4) — a whole
    *  album, or a run of tracks for an artist show. Identity only: nothing on
    *  the air path branches on it. `index`/`size` are stamped from the plan, so
@@ -223,11 +236,20 @@ export interface RequestResult {
 /** `/state` response. The booth log (`djLog`) is operator diagnostics and is
  *  not part of this public read; older controllers still send it. */
 export interface StationState {
+  /** Queue's live-edge current item. A buffered listener may still hear the prior track. */
+  current?: QueueEntry | null;
   upcoming: QueueEntry[];
+  /** Human-readable description of the imminent seam from the public queue projection. */
+  nextTransition?: string | null;
   /** What `upcoming[].airsAt` means: 'fade-start' is the instant the item's
    *  fade in begins, with each seam's overlap already taken off. Absent on an
    *  older controller, whose airsAt is the previous item's end. */
   airsAtIs?: 'fade-start';
+  /** What the on-air clock counts from: 'heard' means a track after a
+   *  between-tracks jingle counts from `current.heardAt`, when it was first
+   *  heard (#2519). Absent on an older controller, which counts from the
+   *  stamp taken as the outgoing track's tail was fed. */
+  airsAtFrom?: 'heard';
   history: QueueEntry[];
   timezone?: string;
   locale?: StationLocale;

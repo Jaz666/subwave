@@ -29,6 +29,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, tru
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
+import { beatThisModelSha256, type WholeTrackBeatGrid } from '../src/schemas/beat-grid.js';
 import { createTempDir, removeTempDir } from './test-utils/temp-dir.js';
 
 const MAX_BYTES = 4096;
@@ -43,6 +44,8 @@ interface AnalyzeBody {
   stems_dir?: string;
   stems_require_marker?: boolean;
   stems_windows?: string[];
+  stem_beats_window?: { destination: string; side: 'head' | 'tail'; startSample: number; endSample: number };
+  stem_beats_audition?: { outgoing: { startSample: number; endSample: number }; output: string };
 }
 
 const seen = { analyze: [] as AnalyzeBody[], render: 0, stream: [] as string[] };
@@ -106,6 +109,26 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
     seen.analyze.push(body);
     onWorkerStart?.();
     if (holdWorker) await holdWorker;
+    if (body.stem_beats_window) {
+      const { destination, side, ...window } = body.stem_beats_window;
+      writeStems(destination, side);
+      res.end(JSON.stringify({ ok: true, facets: {
+        stem_beats_window: { status: 'ok', data: {
+          stem_beats_window: { ...window, side, sampleRate: 44100, model: 'htdemucs' },
+        } },
+      } }));
+      return;
+    }
+    if (body.stem_beats_audition) {
+      const { outgoing, output } = body.stem_beats_audition;
+      writeFileSync(output, Buffer.alloc(100));
+      res.end(JSON.stringify({ ok: true, facets: {
+        stem_beats_audition: { status: 'ok', data: {
+          stem_beats_audition: { path: output, clip_sec: (outgoing.endSample - outgoing.startSample) / 44100 },
+        } },
+      } }));
+      return;
+    }
     // A worker that honours stems_windows separates only the windows named.
     const windows = body.stems_windows ?? ['head', 'tail'];
     if (body.stems_dir) {
@@ -845,4 +868,58 @@ test('vetoes: nothing reaches the worker or Navidrome', async () => {
   assert.equal(settings.get().transitions.pickTimeStems, cur.transitions.pickTimeStems);
   // And with the gates open again it runs.
   assert.equal((await run('v1').outcome).ran, true);
+});
+
+test('a cold-cache Regular Stem Blend renders its exact source windows and discards a swapped pair', async () => {
+  await settings.update({
+    audio: { wholeTrackBeatGrids: true },
+    transitions: { stemsStyle: 'new-style', newStyleStemBlends: true },
+  });
+  const putGrid = db.requireDb().prepare(
+    'INSERT INTO whole_track_beat_grids (track_id, revision, grid_json) VALUES (?, ?, ?)',
+  );
+  const out = { id: 'regular-out', gainDb: 0, replayGain: null };
+  const inn = { id: 'regular-in', gainDb: 0, replayGain: null };
+  const source = { complete: true as const, sha256: 'a'.repeat(64), bytes: 2048 };
+  for (const { id } of [out, inn]) {
+    addTrack(id);
+    const grid: WholeTrackBeatGrid = {
+      version: 1, backend: 'beat-this-onnx', model: 'small0', preprocessingVersion: 1,
+      modelSha256: beatThisModelSha256.small0[0], status: 'ready', durationMs: 200_000,
+      beatsMs: Array.from({ length: 400 }, (_, i) => i * 500),
+      downbeatsMs: Array.from({ length: 100 }, (_, i) => i * 2000),
+      source,
+    };
+    putGrid.run(id, 'current', JSON.stringify(grid));
+  }
+  assert.equal(await stemCache.hasWindow(out.id, 'tail'), false);
+  assert.equal(await stemCache.hasWindow(inn.id, 'head'), false);
+  const start = seen.analyze.length;
+  const clip = await stemBlend.maybeRenderBlend(out, inn, 300);
+  assert.ok(clip);
+  assert.deepEqual([clip.outCueSec, clip.inCueSec, clip.clipSec], [164.3, 15.7, 16]);
+  const [tail, head, render] = seen.analyze.slice(start);
+  assert.deepEqual(tail.stem_beats_window, {
+    destination: tail.stem_beats_window?.destination, side: 'tail',
+    source, startSample: 164 * 44100, endSample: 180 * 44100,
+  });
+  assert.deepEqual(head.stem_beats_window, {
+    destination: head.stem_beats_window?.destination, side: 'head',
+    source, startSample: 0, endSample: 16 * 44100,
+  });
+  assert.ok(render.stem_beats_audition);
+  assert.equal(existsSync(clip.clipPath), true);
+  assert.ok(clip.preview);
+  assert.equal(existsSync(path.join(clip.preview.directory, '.stem-beats-preview.json')), true);
+
+  let adjacent = true;
+  let requests = 0;
+  onWorkerStart = () => { if (++requests === 3) adjacent = false; };
+  try {
+    assert.equal(await stemBlend.maybeRenderBlend(out, inn, 300, { pairStillAdjacent: () => adjacent }), null);
+    assert.equal(requests, 3);
+    assert.deepEqual(readdirSync(path.dirname(clip.clipPath)), [path.basename(clip.clipPath)]);
+  } finally {
+    onWorkerStart = null;
+  }
 });

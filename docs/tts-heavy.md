@@ -682,7 +682,7 @@ the device used and the reason for any CPU fallback. Library backfills and re-me
 device** setting controls background grid preparation on queued or airing tracks
 and defaults to CPU.
 
-In DJ mode with pair-aware transitions enabled, a saved grid can start a
+In DJ mode, a saved grid can start a
 plain crossfade on a nearby outgoing downbeat. It can also capture a measured
 bar for an exit loop, align the chop gate, or time the washout echo to the
 outgoing beat. The mixer checks that its download from the music server

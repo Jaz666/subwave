@@ -669,6 +669,12 @@ export async function migrate(embeddingDim: number, reseed = false, adoptStoredD
   )`);
   ensureWholeTrackBeatGridColumns(d);
   deleteOrphanWholeBeatGridsOnce(d);
+  d.exec(`CREATE TABLE IF NOT EXISTS stem_beats_cues (
+    track_id TEXT NOT NULL PRIMARY KEY REFERENCES whole_track_beat_grids(track_id)
+      ON UPDATE CASCADE ON DELETE CASCADE,
+    grid_revision TEXT NOT NULL,
+    cues_json TEXT NOT NULL
+  )`);
   return effectiveDim;
 }
 

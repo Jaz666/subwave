@@ -190,14 +190,14 @@ export default function LibraryTaggingModal(p: Props) {
     After starting, find progress, results and <b>Cancel job</b> under <b>Library jobs</b> on the Library page.
   </p>;
   const beatGridOptions = (refresh: boolean) => (
-    <details key={refresh ? 'rescan-grids' : 'run-grids'} className="border-t border-dashed border-separator-strong pt-3">
-      <summary className="cursor-pointer text-[11px] font-bold text-ink">Advanced · Beat grids</summary>
+    <details key={refresh ? 'rescan-transition-data' : 'run-transition-data'} className="border-t border-dashed border-separator-strong pt-3">
+      <summary className="cursor-pointer text-[11px] font-bold text-ink">Advanced · Beat grids and transition prep</summary>
       <p className="mt-2 text-[11px] text-muted">
-        Measure beat and bar timing for smoother transitions. Grids can prepare as tracks play, and a batch gets the station ready sooner.
+        Prepare whole-track Beat This grids. New Style Stem Beats cues are fitted in the same job when enabled; Stem Blend uses the grids with the existing outro cue from Acoustic Analysis.
       </p>
       <p className="mt-1 text-[11px] text-muted">
-        {refresh ? 'Touches tracks with a saved whole-track result.' : 'Touches tracks with missing or outdated whole-track grids.'}
-        {' '}Starts a separate job with its own track limit. It uses no LLM.
+        {refresh ? 'Re-scans tracks with saved transition data.' : 'Prepares missing or outdated transition data.'}
+        {' '}Stem extraction and pair checks happen at pick time. This job uses no LLM.
       </p>
       <BeatGridDialogControls onDone={() => p.onOpenChange(false)} analysisOff={p.analysisOff} busy={p.busy}
         fixedRefresh={refresh} />
@@ -206,7 +206,7 @@ export default function LibraryTaggingModal(p: Props) {
 
   if (p.intent === 'beat-grids') {
     return (
-      <Modal open={p.open} onOpenChange={p.onOpenChange} title="Library Tagger · Advanced" width={620}>
+      <Modal open={p.open} onOpenChange={p.onOpenChange} title="Library Tagger · Transition data" width={620}>
         {p.open && <BeatGridDialogControls onDone={() => p.onOpenChange(false)} analysisOff={p.analysisOff} busy={p.busy} />}
       </Modal>
     );

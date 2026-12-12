@@ -236,7 +236,7 @@ regular cadence — it's cheap insurance.
 - **Stem cache budget** is the disk budget in GB. If it holds too few tracks,
   raise it to cover more of the library, then run the analysis pass to backfill.
 - **Stem cache** keeps the separated stems on disk. **Stem-blend seams** needs
-  that cache and **Pair-aware transitions** enabled, plus a heavy analyzer (Demucs).
+  that cache plus a heavy analyzer (Demucs).
 - Name these controls as shown here; do not tell operators to edit property paths.
 
 ## Where to look when things break

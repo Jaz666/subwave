@@ -1,5 +1,7 @@
 import express from 'express';
 import path from 'node:path';
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { requireAdmin } from '../../middleware/auth.js';
 import * as library from '../../music/library.js';
 import * as blocklist from '../../music/blocklist.js';
@@ -28,7 +30,10 @@ import { validateBodyAsync } from '../../middleware/validate.js';
 import { manualTagSchema, originalYearSchema } from '../../schemas/library.js';
 import type { z } from 'zod';
 import { parseIntSafe, encodeCursor, decodeCursor } from './params.js';
-import { prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
+import { withStemBeatsWindows } from '../../music/stem-beats-extraction.js';
+import { requestStemBeatsAudition } from '../../music/analyzer.js';
+import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
+import { listStemBeatsCandidates, prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
 import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
 
 type ManualTagBody = z.output<ReturnType<typeof manualTagSchema>>;
@@ -50,7 +55,17 @@ interface LibrarySong {
 
 export const router = express.Router();
 
-router.get('/library/beat-grids', requireAdmin, (_req, res) => res.json(beatGridStatus()));
+router.get('/library/beat-grids', requireAdmin, (_req, res) => res.json({
+  ...beatGridStatus(), latestStemPreparation: queue.latestStemPreparation(),
+}));
+
+router.get('/library/stem-beats/candidates', requireAdmin, (_req, res) => {
+  try {
+    return res.json({ tracks: listStemBeatsCandidates() });
+  } catch {
+    return res.status(503).json({ error: 'Stem Beats candidates could not be read.' });
+  }
+});
 
 router.patch('/library/beat-grids', requireAdmin, async (req, res) => {
   const { paused, enabled, pickTimeDevice } = req.body ?? {};
@@ -60,21 +75,37 @@ router.patch('/library/beat-grids', requireAdmin, async (req, res) => {
     (enabled !== undefined && typeof enabled !== 'boolean')) {
     return res.status(400).json({ error: 'Invalid Beat grids setting.' });
   }
-  await settings.update({ audio: {
-    ...(paused !== undefined ? { beatGridBackgroundPaused: paused } : {}),
-    ...(enabled !== undefined ? { wholeTrackBeatGrids: enabled } : {}),
-    ...(pickTimeDevice !== undefined ? { beatGridPickTimeDevice: pickTimeDevice } : {}),
-  } });
+  try {
+    await settings.update({ audio: {
+      ...(paused !== undefined ? { beatGridBackgroundPaused: paused } : {}),
+      ...(enabled !== undefined ? { wholeTrackBeatGrids: enabled } : {}),
+      ...(pickTimeDevice !== undefined ? { beatGridPickTimeDevice: pickTimeDevice } : {}),
+    } });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('one-way opt-in')) {
+      return res.status(409).json({ error: error.message });
+    }
+    throw error;
+  }
   return res.json(beatGridStatus());
 });
 
 router.post('/library/beat-grids/backfill', requireAdmin, (req, res) => {
-  const { limit = 100, refresh = false } = req.body ?? {};
-  if (!Number.isInteger(limit) || limit < 0 || typeof refresh !== 'boolean') {
+  const { limit = 100, refresh = false, trackIds, refreshCues = false, cuesOnly = false } = req.body ?? {};
+  if (!Number.isInteger(limit) || limit < 0 || typeof refresh !== 'boolean'
+    || typeof refreshCues !== 'boolean' || typeof cuesOnly !== 'boolean'
+    || (trackIds !== undefined && (!Array.isArray(trackIds) || trackIds.length < 1
+      || trackIds.length > 5000 || trackIds.some((id: unknown) => typeof id !== 'string' || !id)))) {
     return res.status(400).json({ error: 'Invalid beat grid backfill limit or mode.' });
   }
   if (!wholeBeatGridEnabled()) return res.status(409).json({ error: 'Beat This is off.' });
-  if (!startBeatGridBackfill(limit, refresh, () => tagger.running)) {
+  if ((trackIds || cuesOnly) && (settings.get().transitions.stemsEnabled === false
+    || settings.get().transitions.stemsStyle !== 'new-style'
+    || settings.get().transitions.newStyleStemBeats !== true)) {
+    return res.status(409).json({ error: 'Enable New Style Stem Beats to prepare its cues.' });
+  }
+  if (!startBeatGridBackfill(limit, refresh, () => tagger.running, trackIds, refreshCues,
+    (kind, message) => queue.log(kind, message), cuesOnly)) {
     return res.status(409).json({ error: 'Library maintenance is already running or the library is unavailable.' });
   }
   return res.status(202).json(beatGridStatus());
@@ -100,11 +131,93 @@ router.post('/library/track/:id/beat-grid', requireAdmin, async (req, res) => {
     return res.status(400).json({ error: 'device must be auto, cpu or gpu' });
   }
   try {
-    const result = await prepareWholeBeatGrid(String(req.params.id), device);
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Whole-track beat grid: preparing ${name}`);
+    const result = await prepareWholeBeatGrid(id, device);
+    queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+      result.outcome === 'measured' || result.outcome === 'reused'
+        ? `Whole-track beat grid ${result.grid.status} for ${name}${'device' in result && result.device ? ` (${result.device})` : ''}`
+        : `Whole-track beat grid ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
     const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
     return res.status(status[result.outcome]).json(result);
   } catch {
     return res.status(502).json({ outcome: 'failed', reason: 'Could not prepare the beat grid.' });
+  }
+});
+
+router.post('/library/track/:id/stem-beats-cues', requireAdmin, async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Stem Beats cues: preparing ${name}`);
+    const result = await prepareStemBeatsCues(id);
+    if (result.outcome === 'measured' || result.outcome === 'reused') {
+      queue.log('analyze', result.cues.incoming.length || result.cues.outgoing.length
+        ? `Stem Beats cues ready for ${name} (${result.cues.incoming.length} incoming, ${result.cues.outgoing.length} outgoing)`
+        : `Stem Beats cue scan found no cues for ${name}`);
+    } else {
+      queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+        `Stem Beats cue prep ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
+    }
+    const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
+    return res.status(status[result.outcome]).json(result);
+  } catch {
+    return res.status(502).json({ outcome: 'failed', reason: 'Could not prepare Stem Beats cues.' });
+  }
+});
+
+router.get('/library/track/:id/stem-beats-pair/:incomingId', requireAdmin, async (req, res) => {
+  await blocklist.load();
+  return res.json(planStemBeatsPair(String(req.params.id), String(req.params.incomingId)));
+});
+
+// Exercise the exact windows before the live renderer consumes them.
+router.post('/library/track/:id/stem-beats-pair/:incomingId/extract', requireAdmin, async (req, res) => {
+  await blocklist.load();
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    const result = await withStemBeatsWindows(plan, Date.now() + 240_000,
+      async ({ outgoing, incoming }) => ({
+        outcome: 'extracted',
+        outgoingSamples: outgoing.endSample - outgoing.startSample,
+        incomingSamples: incoming.endSample - incoming.startSample,
+        model: outgoing.model,
+      }));
+    return res.json(result);
+  } catch (error) {
+    return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+  }
+});
+
+router.post('/library/track/:id/stem-beats-pair/:incomingId/audition', requireAdmin, async (req, res) => {
+  await blocklist.load();
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    const deadlineMs = Date.now() + 240_000;
+    await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing, incoming }) => {
+      const destination = path.join(path.dirname(outgoing.directory), 'audition.wav');
+      const answer = await requestStemBeatsAudition({
+        timing: plan.timing,
+        mix_style: plan.style,
+        brightness: plan.brightness,
+        outgoing, incoming, output: destination,
+      }, deadlineMs);
+      const clip = answer?.data?.stem_beats_audition as { path?: unknown; clip_sec?: unknown } | undefined;
+      if (answer?.status !== 'ok' || clip?.path !== destination || typeof clip.clip_sec !== 'number') {
+        throw new Error(answer?.reason ?? 'Stem Beats audition render failed.');
+      }
+      res.type('audio/wav');
+      res.setHeader('Cache-Control', 'no-store');
+      await pipeline(createReadStream(destination), res);
+    });
+  } catch (error) {
+    if (!res.headersSent) return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+    res.destroy(error as Error);
   }
 });
 
@@ -493,7 +606,8 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
     // untaggable memory. The input and the write are the bulk path's own
     // (tagInputFor, recordTagAnswer), so the model hears the same evidence
     // (#2281), an empty answer is left untagged and marked here too, never saved
-    // as a tag (#2283), and the measured stamp is the same one. Step 1 wrote the
+    // as a tag (#2283), an answer with no energy is not saved at all (#2488),
+    // and the measured stamp is the same one. Step 1 wrote the
     // row this input is built from.
     if (!rec) return res.status(404).json({ error: 'track metadata not found' });
     const input = tagInputFor(rec);
@@ -509,6 +623,11 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
         `/library/retag ${id}: untaggable (${result.offVocab ? 'every mood was outside the vocabulary' : "the model couldn't tell"}), left untagged`,
       );
       return res.json({ id, moods: [], energy: null, untaggable: true });
+    }
+    if (outcome === 'no-energy') {
+      // Moods but no energy (#2488): nothing saved, the stored tags stand.
+      queue.log('warn', `/library/retag ${id}: the model named moods but no energy, nothing saved`);
+      return res.status(502).json({ error: 'the model named moods but no energy · nothing saved, try again' });
     }
     const tagged = library.get(id);
     res.json({ id, moods: result.moods, energy: result.energy, taggedAt: tagged?.taggedAt });

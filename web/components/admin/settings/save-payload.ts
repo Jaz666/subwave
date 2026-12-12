@@ -87,7 +87,11 @@ export function stemsSavePayload(form: FormState) {
   const n = numberFields();
   const patch = {
     transitions: {
-      pairDrain: form.transitions.pairDrain,
+      stemsEnabled: form.transitions.stemsEnabled,
+      stemsStyle: form.transitions.stemsStyle,
+      cacheNewStyleStems: form.transitions.cacheNewStyleStems,
+      newStyleStemBlends: form.transitions.newStyleStemBlends,
+      newStyleStemBeats: form.transitions.newStyleStemBeats,
       stemBlends: form.transitions.stemBlends,
       pickTimeStems: form.transitions.pickTimeStems,
     },

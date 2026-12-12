@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +27,8 @@ let changedDuringMeasurement = false;
 let malformed = false;
 let sparse = false;
 let missingModel = false;
+let cueRequests = 0;
+let replaceWhileFittingCues = false;
 let measured = 0;
 let facetRequests = 0;
 let lastGridDevice: string | undefined;
@@ -50,6 +52,23 @@ const sidecar = createServer(async (req, res) => {
   }
   if (facet === 'beat_grid') lastGridOptIn = payload.whole_beat_grid_opt_in;
   const answer = (data: object) => send({ ok: true, facets: { [facet]: { status: 'ok', data } } });
+  if (facet === 'stem_beats_window') {
+    const { destination, ...window } = payload.stem_beats_window;
+    for (const name of ['drums', 'bass', 'other', 'vocals']) {
+      await writeFile(join(destination, `${window.side}-${name}.flac`), 'fixture');
+    }
+    if (window.originalEdgeSamples) await writeFile(join(destination, 'original-edge.flac'), 'fixture');
+    return answer({ stem_beats_window: { ...window, sampleRate: 44100, model: 'htdemucs' } });
+  }
+  if (facet === 'stem_beats_cues') {
+    cueRequests++;
+    assert.equal(payload.stem_beats_grid.source.sha256, current.sha256);
+    if (replaceWhileFittingCues) current = fingerprint('f');
+    return answer({ stem_beats_cues: {
+      incoming: [{ sourceSeconds: 0.5, bpm: 120, strength: 1, reason: 'opening', timingSource: 'fitted-grid' }],
+      outgoing: [],
+    } });
+  }
   if (facet === 'beat_grid_source' || payload.beat_grid_source?.sha256 === current.sha256) {
     return answer({ beat_grid_source: current });
   }
@@ -70,7 +89,7 @@ process.env.ANALYZE_URL = `http://127.0.0.1:${(sidecar.address() as AddressInfo)
 
 const db = await import('../src/music/library-db.js');
 const { canonicalId } = await import('../src/music/id-canonical.js');
-const { cachedWholeBeatGrid, compactLegacyWholeBeatGridRows, prepareQueuedWholeBeatGrid, prepareWholeBeatGrid } = await import('../src/music/whole-beat-grid.js');
+const { cachedWholeBeatGrid, compactLegacyWholeBeatGridRows, prepareQueuedWholeBeatGrid, prepareStemBeatsCues, prepareWholeBeatGrid } = await import('../src/music/whole-beat-grid.js');
 await db.open({ embeddingDim: 8 });
 const file = { title: 'Fixture', artist: 'Fixture', fileSize: 123 };
 const legacy = '1'.repeat(32);
@@ -444,6 +463,126 @@ test('backfill pauses between tracks, keeps completed grids and resumes gaps', a
   for (let i = 0; i < 120 && beatGridStatus().job?.status === 'running'; i++) await delay(20);
   assert.equal(beatGridStatus().job?.status, 'complete');
   assert.equal(measured, before + 1);
+});
+
+test('Stem Beats reuses verified cues and rejects results from a replaced recording', async () => {
+  const id = 'stem-beats-cue-test';
+  const previousSource = current;
+  current = fingerprint('d');
+  process.env.ANALYZE_DOWNBEATS = 'beat-this';
+  db.upsertTrackMeta(id, file);
+  try {
+    assert.equal((await prepareStemBeatsCues(id)).outcome, 'conflict');
+    assert.equal((await prepareWholeBeatGrid(id)).outcome, 'measured');
+    const first = await prepareStemBeatsCues(id);
+    assert.equal(first.outcome, 'measured');
+    assert.deepEqual(await prepareStemBeatsCues(id), { ...first, outcome: 'reused' });
+    assert.equal(cueRequests, 1);
+
+    assert.equal((await prepareWholeBeatGrid(id, 'cpu', true)).outcome, 'measured');
+    replaceWhileFittingCues = true;
+    assert.equal((await prepareStemBeatsCues(id)).outcome, 'conflict');
+    assert.equal(cueRequests, 2);
+    assert.equal(db.requireDb().prepare('SELECT cues_json FROM stem_beats_cues WHERE track_id = ?').pluck().get(id), undefined);
+  } finally {
+    replaceWhileFittingCues = false;
+    current = previousSource;
+  }
+});
+
+test('the selected pair fills missing grids and cues in one encounter and reuses them on retry', async () => {
+  const tracks = ['stem-beats-cold-out', 'stem-beats-cold-in'].map(id => ({ id, duration: 120 }));
+  const previousSource = current;
+  const settings = await import('../src/settings.js');
+  const { prepareStemPairEvidence } = await import('../src/music/whole-beat-grid.js');
+  const originalTransitions = settings.get().transitions;
+  const paused = settings.get().audio.beatGridBackgroundPaused;
+  const downbeats = process.env.ANALYZE_DOWNBEATS;
+  process.env.ANALYZE_DOWNBEATS = 'beat-this';
+  current = fingerprint('e');
+  for (const { id } of tracks) {
+    db.upsertTrackMeta(id, { ...file, genres: ['House'] });
+    db.requireDb().prepare('UPDATE tracks SET bpm = 120 WHERE id = ?').run(id);
+  }
+  measureFixture = async () => ({ ...playbackGrid, source: current });
+  try {
+    await settings.update({
+      audio: { beatGridBackgroundPaused: false },
+      transitions: { stemsEnabled: true, stemsStyle: 'new-style', newStyleStemBeats: true },
+    });
+    const beforeCues = cueRequests;
+    const beforeGrids = measured;
+    await prepareStemPairEvidence(tracks, Date.now() - 1, () => true);
+    await prepareStemPairEvidence(tracks, Date.now() + 5000, () => false);
+    assert.equal(measured, beforeGrids);
+    await prepareStemPairEvidence(tracks, Date.now() + 5000, () => true);
+    assert.equal(measured, beforeGrids + 2);
+    assert.equal(cueRequests, beforeCues + 2);
+    for (const { id } of tracks) assert.ok(cachedWholeBeatGrid(id));
+    const beforeRetry = facetRequests;
+    await prepareStemPairEvidence(tracks, Date.now() + 5000, () => true);
+    assert.equal(facetRequests, beforeRetry);
+  } finally {
+    measureFixture = undefined;
+    current = previousSource;
+    if (downbeats === undefined) delete process.env.ANALYZE_DOWNBEATS;
+    else process.env.ANALYZE_DOWNBEATS = downbeats;
+    await settings.update({ audio: { beatGridBackgroundPaused: paused }, transitions: { stemsEnabled: originalTransitions.stemsEnabled,
+      stemsStyle: originalTransitions.stemsStyle, newStyleStemBeats: originalTransitions.newStyleStemBeats } });
+  }
+});
+
+test('Stem Beats pair planning chooses source-matched cues and bounded split-tempo windows', async () => {
+  const { planStemBeatsPair } = await import('../src/music/stem-beats-pair.js');
+  const outId = 'plan-stem-out', inId = 'plan-stem-in';
+  const sql = db.requireDb();
+  const putGrid = sql.prepare('INSERT INTO whole_track_beat_grids (track_id, revision, grid_json) VALUES (?, ?, ?)');
+  const putCues = sql.prepare('INSERT OR REPLACE INTO stem_beats_cues (track_id, grid_revision, cues_json) VALUES (?, ?, ?)');
+  const cue = { strength: 1, timingSource: 'fitted-grid', timingValidated: true };
+  const downbeats = process.env.ANALYZE_DOWNBEATS;
+  process.env.ANALYZE_DOWNBEATS = 'beat-this';
+  try {
+    for (const id of [outId, inId]) {
+      db.upsertTrackMeta(id, file);
+      putGrid.run(id, 'current', JSON.stringify(playbackGrid));
+    }
+    putCues.run(outId, 'current', JSON.stringify({
+      outgoing: [{ ...cue, sourceSeconds: 90, phraseEndSeconds: playbackGrid.durationMs / 1000, bpm: 120, reason: 'ending' }],
+      incoming: [],
+    }));
+    const incoming = (bpm: number, sourceSeconds: number) => JSON.stringify({
+      incoming: [{ ...cue, sourceSeconds, bpm, reason: 'opening' }], outgoing: [],
+    });
+    putCues.run(inId, 'stale', incoming(128, 24));
+    assert.equal(planStemBeatsPair(outId, inId).outcome, 'missing-cues');
+    putCues.run(inId, 'current', incoming(150, 24));
+    assert.equal(planStemBeatsPair(outId, inId).outcome, 'tempo-rejected');
+    putCues.run(inId, 'current', incoming(128, 0.5));
+    assert.equal(planStemBeatsPair(outId, inId).outcome, 'window-unavailable');
+    putCues.run(inId, 'current', incoming(128, 24));
+    const proposal = planStemBeatsPair(outId, inId);
+    assert.equal(proposal.outcome, 'ready');
+    if (proposal.outcome !== 'ready') throw new Error('missing Stem Beats proposal');
+    assert.equal(proposal.tempo.mode, 'split');
+    assert.equal(proposal.incoming.revision, 'current');
+    assert.deepEqual(proposal.outgoing.source, playbackGrid.source);
+    assert.ok(proposal.timing.clipFrames <= 120 * 44100);
+    const { withStemBeatsWindows } = await import('../src/music/stem-beats-extraction.js');
+    const directory = await withStemBeatsWindows(proposal, Date.now() + 5000, async ({ outgoing, incoming }) => {
+      assert.equal(outgoing.startSample, proposal.timing.outgoingStartSample);
+      assert.ok(outgoing.endSample / 44.1 < playbackGrid.durationMs);
+      assert.equal(incoming.endSample, proposal.timing.incomingResumeSample);
+      await access(join(incoming.directory, 'head-vocals.flac'));
+      return incoming.directory;
+    });
+    await assert.rejects(access(directory), { code: 'ENOENT' });
+    sql.prepare("UPDATE whole_track_beat_grids SET revision = 'changed' WHERE track_id = ?").run(inId);
+    await assert.rejects(withStemBeatsWindows(proposal, Date.now() + 5000, async () => {}), /plan is stale/);
+
+  } finally {
+    if (downbeats === undefined) delete process.env.ANALYZE_DOWNBEATS;
+    else process.env.ANALYZE_DOWNBEATS = downbeats;
+  }
 });
 
 test('station defaults to Legacy and persists an explicit Whole-track choice', async () => {
