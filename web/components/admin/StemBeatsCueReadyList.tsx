@@ -8,7 +8,7 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { fetchPlaylistDetail, playlistKeys, usePlaylistIndexQuery } from './playlist-builder/queries';
 import { PreviewBar, PreviewButton, usePreviewControls } from './library/PreviewControls';
-import { MixingDeskStatusIcon } from './stems/MixingDeskStatusIcon';
+import { cueStatusLabel, MixingDeskStatusIcon } from './stems/MixingDeskStatusIcon';
 import { refreshPlaylistCatalogues } from './playlist-cache';
 
 const PAGE_SIZE = 25;
@@ -318,8 +318,8 @@ export default function StemBeatsCueReadyList({ tracks, loading, error, scanDisa
             <div className="truncate text-xs text-muted">{item.artist || 'Unknown artist'}{item.album ? ` · ${item.album}` : ''}{!item.scanned && <span className="ml-2">Not scanned</span>}</div>
           </div>
           <span className="flex shrink-0 items-center gap-1.5" role="group" aria-label="Stem Beats cue roles">
-            <MixingDeskStatusIcon icon={ArrowLeftToLine} grid state={item.incomingReady ? 'suitable' : 'unavailable'} label={`Incoming cue: ${item.incomingReady ? 'ready' : 'unavailable'}`} />
-            <MixingDeskStatusIcon icon={ArrowRightToLine} grid state={item.outgoingReady ? 'suitable' : 'unavailable'} label={`Outgoing cue: ${item.outgoingReady ? 'ready' : 'unavailable'}`} />
+            <MixingDeskStatusIcon icon={ArrowLeftToLine} cue state={item.incomingReady ? 'suitable' : 'unavailable'} label={cueStatusLabel('Incoming', item.incomingReady ? 'suitable' : 'unavailable')} />
+            <MixingDeskStatusIcon icon={ArrowRightToLine} cue state={item.outgoingReady ? 'suitable' : 'unavailable'} label={cueStatusLabel('Outgoing', item.outgoingReady ? 'suitable' : 'unavailable')} />
           </span>
           <Button variant="outline" className="min-h-9 shrink-0 px-2.5" disabled={!!queuing} onClick={() => void queueTrack(item)}
             title="Add to queue" aria-label={`Add ${item.title} to queue`}>

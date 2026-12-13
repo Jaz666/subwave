@@ -32,6 +32,7 @@ export function planRegularStemBlend(
   out: AcousticEvidence, inn: AcousticEvidence,
   outGrid: WholeTrackBeatGrid, inGrid: WholeTrackBeatGrid,
   outTrimEndSec?: number | null,
+  inTrimStartSec?: number | null,
 ) {
   const outroSource = out.outro?.gridProvenance?.source;
   if (outroSource?.complete
@@ -47,7 +48,11 @@ export function planRegularStemBlend(
   if (end == null || !Number.isFinite(end) || end <= start) return null;
   // Leave the actual seam overlap inside both the recording and any trim.
   const tail = eightBars(outGrid.downbeatsMs, start, Math.min(end, outGrid.durationMs), 'tail');
-  const head = eightBars(inGrid.downbeatsMs, 0, inGrid.durationMs, 'head');
+  const incomingStartMs = inTrimStartSec == null ? 0 : inTrimStartSec * 1000;
+  if (!Number.isFinite(incomingStartMs) || incomingStartMs < 0) return null;
+  // Start at the first whole downbeat after trimmed silence, so the rendered
+  // opening contains neither the silence nor a partial bar.
+  const head = eightBars(inGrid.downbeatsMs, incomingStartMs, inGrid.durationMs, 'head');
   if (!tail || !head || tail.startMs <= 10_000
     || tail.startMs + CLIP_SEAM_CROSS_SEC * 1000 >= Math.min(outGrid.durationMs, (outTrimEndSec ?? Infinity) * 1000)) return null;
   const tempo = tempoMatch(windowBpm(outGrid.beatsMs, tail.startMs, tail.endMs),

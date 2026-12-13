@@ -46,7 +46,7 @@ function currentStyle(): Style {
 }
 
 async function assertCurrent(style: Style, identity: string): Promise<void> {
-  if (currentStyle() !== style || await stemRootIdentity(cache.stemsRoot()).catch(() => null) !== identity) {
+  if (await stemRootIdentity(cache.stemsRoot()).catch(() => null) !== identity || currentStyle() === style) {
     throw new CleanupConflict(freshRun);
   }
 }
@@ -158,7 +158,7 @@ export function createStemCleanup(protectedIds: () => ReadonlySet<string>) {
 
   return {
     async preview(style: Style, choice: Choice) {
-      if (style !== currentStyle()) throw new CleanupConflict('Save the stem style before running cleanup.');
+      if (style === currentStyle()) throw new CleanupConflict('Cleanup is available for the inactive stem style.');
       if (style === 'legacy' && choice === 'stale') throw new CleanupConflict('Stale window cleanup is for New Style.');
       const status = await online();
       if (!status.online) throw new CleanupConflict(status.message ?? 'The stems mount is offline.');

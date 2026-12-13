@@ -3,12 +3,13 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { statSync } from 'node:fs';
 import { logEvent } from '../observability/events.js';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { deflateRawSync } from 'node:zlib';
 import * as settings from '../settings.js';
 import { beatGridSourceSchema, wholeTrackBeatGridSchema, type BeatGridSource, type WholeTrackBeatGrid } from '../schemas/beat-grid.js';
-import { envStr } from '../util/env.js';
 import { requestStemBeatsCues, requestWholeBeatGrid, type BeatGridDevice } from './analyzer.js';
+import { quietOnlyEnabled } from './analyze-quiet-pure.js';
 import { bulkPassRunning } from './tagger-lock.js';
 import {
   analyzerJobActive,
@@ -19,12 +20,24 @@ import {
   releaseAnalyzerJob,
 } from './analyzer-job-slot.js';
 import { stemBeatsDanceGenres } from './stem-beats-eligibility.js';
-import { getDb, getDbNonce, getTrackLite, requireDb } from './library-db.js';
+import { getDb, getDbNonce, getTrackLite, markTextVectorDirtyIfSoundChanged, requireDb, planGridTempo, storeTempoPlan, tempoRows } from './library-db.js';
+import { gridTempoCorrection } from './grid-tempo.js';
+import { savedGridFor, savedTempoGrid, type SavedTempoRow } from './saved-beat-grid.js';
+import { requestBeatGridCoverageRefresh } from './beat-grid-coverage.js';
 import * as subsonic from './subsonic.js';
 
 type Preparation =
   | { outcome: 'measured' | 'reused'; grid: WholeTrackBeatGrid; device?: 'cpu' | 'gpu'; fallbackReason?: string }
-  | { outcome: 'missing' | 'unavailable' | 'conflict' | 'failed'; reason: string };
+  | { outcome: 'conflict'; code: ConflictCode; reason: string }
+  | { outcome: 'missing' | 'unavailable' | 'failed'; reason: string };
+
+// Why a preparation could not run or could not be saved. Callers branch on the
+// code; `reason` is the operator-facing text and may change.
+//   grid-busy   another grid preparation holds the slot
+//   stems-busy  a pick-time stem separation holds the analyzer
+//   changed     the track row or recording moved during preparation
+//   size        the measured recording's size is not the library's
+export type ConflictCode = 'grid-busy' | 'stems-busy' | 'changed' | 'size';
 
 interface TrackSnapshot {
   rowId: number;
@@ -37,6 +50,7 @@ interface TrackSnapshot {
   encodingVersion: number | null;
   sourceBytes: number | null;
   hasCues: number;
+  hasCurrentCues: number;
 }
 
 function snapshot(trackId: string): TrackSnapshot | undefined {
@@ -44,7 +58,9 @@ function snapshot(trackId: string): TrackSnapshot | undefined {
     SELECT t.rowid AS rowId, t.file_size AS bytes, t.file_path AS path, t.title,
            g.revision, g.grid_json AS gridJson, g.grid_blob AS gridBlob,
            g.encoding_version AS encodingVersion, g.source_bytes AS sourceBytes,
-           EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision) AS hasCues
+           EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision) AS hasCues,
+           EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision
+             AND CASE WHEN json_valid(c.cues_json) THEN json_extract(c.cues_json, '$.cuePolicy') = 3 ELSE 0 END) AS hasCurrentCues
     FROM tracks t LEFT JOIN whole_track_beat_grids g ON g.track_id = t.id WHERE t.id = ?
   `).get(trackId) as TrackSnapshot | undefined;
 }
@@ -54,33 +70,97 @@ function sameSnapshot(a: TrackSnapshot, b: TrackSnapshot | undefined): boolean {
     && a.title === b.title && a.revision === b.revision;
 }
 
-function parseSavedGrid(gridJson: string | null, gridBlob: Buffer | null, encodingVersion: number | null): WholeTrackBeatGrid | null {
+// Whole-track grids (preparation and on-air timing) are the operator's own
+// switch, off unless audio.wholeTrackBeatGrids is set on. ANALYZE_DOWNBEATS
+// opts the analyzer's head and tail window grids in to Beat This and never
+// turns this on: a station that tried window grids has not asked for new
+// timing on air.
+export function wholeBeatGridEnabled(): boolean {
+  return settings.get().audio.wholeTrackBeatGrids === true;
+}
+
+// The analyzer reads in this container, so this is findLibraryFile(), never
+// getLocalPath(), whose proof is the mixer's. A file at another size is not
+// the recording the library row describes: the URL route measures that one.
+function localAudioPath(row: TrackSnapshot | undefined, trackId: string): string | null {
+  if (!row?.path || row.bytes == null || !row.title) return null;
+  const path = subsonic.findLibraryFile({ id: trackId, path: row.path, size: row.bytes, title: row.title });
+  if (!path) return null;
   try {
-    const json = gridBlob && encodingVersion === 1
-      ? inflateRawSync(gridBlob).toString('utf8')
-      : gridJson;
-    if (!json) return null;
-    const parsed = wholeTrackBeatGridSchema.safeParse(JSON.parse(json));
-    return parsed.success ? parsed.data : null;
+    return statSync(path).size === row.bytes ? path : null;
   } catch {
     return null;
   }
 }
 
-export function wholeBeatGridEnabled(): boolean {
-  return settings.get().audio.wholeTrackBeatGrids
-    ?? envStr('ANALYZE_DOWNBEATS', '').trim().toLowerCase() === 'beat-this';
+function applyAutomaticTempo(trackId: string, grid: WholeTrackBeatGrid) {
+  if (!wholeBeatGridEnabled()) return;
+  const db = requireDb();
+  db.transaction(() => {
+    const row = tempoRows(db).get(trackId);
+    if (!row) return;
+    const plan = planGridTempo(row, 'prepare', grid);
+    if (plan && storeTempoPlan(row, plan)) markTextVectorDirtyIfSoundChanged(trackId, ['measured']);
+  }).immediate();
 }
 
-function localAudioPath(row: TrackSnapshot | undefined, trackId: string): string | null {
-  if (!row?.path || row.bytes == null || !row.title) return null;
-  return subsonic.getLocalPath({ id: trackId, path: row.path, size: row.bytes, title: row.title });
+export async function suspectBpms() {
+  const db = requireDb();
+  const rows = db.prepare(`SELECT t.id, t.title, t.artist, t.bpm, t.genres, t.file_size AS bytes,
+    g.revision, g.grid_json AS gridJson, g.grid_blob AS gridBlob, g.encoding_version AS encodingVersion,
+    g.source_bytes AS sourceBytes, d.source_sha AS reviewed, g.tempo_source_sha, t.grid_provenance_json AS headProvenance
+    FROM whole_track_beat_grids g JOIN tracks t ON g.track_id = t.id
+    LEFT JOIN grid_tempo_decisions d ON d.track_id = g.track_id
+    WHERE COALESCE(g.tempo_applied, 0) = 0 AND g.status = 'ready' AND t.bpm > 0`).all() as Array<
+    SavedTempoRow & Pick<TrackSnapshot, 'revision'>
+      & { id: string; title: string; artist: string; bpm: number; genres: string | null; reviewed: string | null }>;
+  const candidates: Array<{ id: string; title: string | null; artist: string | null; bpm: number;
+    revision: string; proposed: number; unlocksStemBeats: boolean; beatsMs: number[]; downbeatsMs: number[] }> = [];
+  let checked = 0;
+  for (const row of rows) {
+    // Keep library review scans from monopolising the controller event loop.
+    if (++checked % 32 === 0) await delay(0);
+    const grid = savedTempoGrid(row);
+    if (!grid || !row.revision || row.reviewed === grid.source.sha256) continue;
+    const correction = gridTempoCorrection(grid, row.bpm);
+    if (!correction || correction.automatic) continue;
+    let unlocksStemBeats = false;
+    if ((row.bpm < 90 || row.bpm > 180) && correction.proposed >= 90 && correction.proposed <= 180) {
+      try { unlocksStemBeats = !!stemBeatsDanceGenres(JSON.parse(row.genres ?? '[]')); }
+      catch { /* Invalid genres cannot establish eligibility. */ }
+    }
+    candidates.push({ id: row.id, title: row.title, artist: row.artist, bpm: row.bpm,
+      revision: row.revision, proposed: correction.proposed, unlocksStemBeats,
+      beatsMs: grid.beatsMs, downbeatsMs: grid.downbeatsMs });
+  }
+  return candidates.sort((a, b) => Number(b.unlocksStemBeats) - Number(a.unlocksStemBeats)
+    || a.title?.localeCompare(b.title ?? '') || a.id.localeCompare(b.id)).slice(0, 12);
 }
 
-function savedGridFor(row: TrackSnapshot | undefined): WholeTrackBeatGrid | null {
-  const grid = row && parseSavedGrid(row.gridJson, row.gridBlob, row.encodingVersion);
-  return grid && (row?.bytes == null || row.bytes === grid.source.bytes)
-    && (row?.sourceBytes == null || row.sourceBytes === grid.source.bytes) ? grid : null;
+export function decideSuspectBpm(id: string, revision: string, bpm: number, accept: boolean) {
+  const db = requireDb();
+  return db.transaction(() => {
+    const row = snapshot(id);
+    const info = tempoRows(db).get(id);
+    if (!info || row?.revision !== revision || info.bpm !== bpm) return false;
+    const grid = savedTempoGrid(info);
+    if (!grid) return false;
+    const correction = gridTempoCorrection(grid, bpm);
+    if (!correction || correction.automatic || info.tempo_applied || info.reviewed === grid.source.sha256) return false;
+    const chosen = accept ? correction.proposed : bpm;
+    if (accept) {
+      db.prepare('UPDATE tracks SET bpm = ? WHERE id = ?').run(chosen, id);
+      markTextVectorDirtyIfSoundChanged(id, ['measured']);
+    }
+    db.prepare(`INSERT OR REPLACE INTO grid_tempo_review_log
+      (track_id, source_sha, revision, stored_bpm, grid_bpm, accepted, evidence_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, grid.source.sha256, revision, bpm, correction.proposed, Number(accept), JSON.stringify(correction.evidence));
+    db.prepare(`INSERT INTO grid_tempo_decisions (track_id, source_sha, chosen_bpm) VALUES (?, ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET source_sha = excluded.source_sha, chosen_bpm = excluded.chosen_bpm`)
+      .run(id, grid.source.sha256, chosen);
+    return true;
+  }).immediate();
 }
 
 // Candidate only. The mixer compares its raw download to source before use.
@@ -99,25 +179,18 @@ export function cachedWholeBeatGridEvidence(trackId: string | null | undefined) 
   }
 }
 
-// Compact legacy JSON a small rowid window at a time during the library scan.
-export function compactLegacyWholeBeatGridRows(afterRowId: number, throughRowId: number): void {
-  const db = getDb();
-  if (!db || throughRowId <= afterRowId) return;
-  const rows = db.prepare(`SELECT g.track_id AS trackId, g.revision, g.grid_json AS gridJson
-    FROM whole_track_beat_grids g JOIN tracks t ON t.id = g.track_id
-    WHERE t.rowid > ? AND t.rowid <= ? AND g.grid_blob IS NULL AND g.encoding_version = 0
-      AND json_valid(g.grid_json)`).all(afterRowId, throughRowId) as Array<{
-        trackId: string; revision: string; gridJson: string;
-      }>;
-  const update = db.prepare(`UPDATE whole_track_beat_grids SET grid_json = '{}', grid_blob = ?, encoding_version = 1
-    WHERE track_id = ? AND revision = ? AND grid_blob IS NULL AND encoding_version = 0`);
-  db.transaction(() => {
-    for (const row of rows) update.run(deflateRawSync(Buffer.from(row.gridJson)), row.trackId, row.revision);
-  }).immediate();
+const sameSource = (a: BeatGridSource, b?: BeatGridSource) => !!b && a.sha256 === b.sha256 && a.bytes === b.bytes;
+const sourceChanged: Extract<Preparation, { outcome: 'conflict' }> = { outcome: 'conflict', code: 'changed', reason: 'The recording or its library entry changed during preparation. Try again.' };
+function analyzerConflict(): Extract<Preparation, { outcome: 'conflict' }> {
+  if (analyzerJobWaiting('pick-time-grid')) {
+    return { outcome: 'conflict', code: 'grid-busy', reason: 'The analyzer is reserved for a pick-time grid upgrade.' };
+  }
+  if (analyzerJobActive('pick-time-stems')) {
+    return { outcome: 'conflict', code: 'stems-busy', reason: 'The analyzer is busy with pick-time stem separation.' };
+  }
+  return { outcome: 'conflict', code: 'grid-busy', reason: 'The analyzer is busy with another analysis job.' };
 }
 
-const sameSource = (a: BeatGridSource, b?: BeatGridSource) => !!b && a.sha256 === b.sha256 && a.bytes === b.bytes;
-const sourceChanged = { outcome: 'conflict' as const, reason: 'The recording or its library entry changed during preparation. Try again.' };
 let preparing = false;
 let preparingPairEvidence = false;
 const backgroundRetries = new Map<string, { row: TrackSnapshot; dbNonce: string; after: number }>();
@@ -264,7 +337,7 @@ export async function prepareQueuedWholeBeatGrid(
         }
         if (cues.outcome !== 'measured' && cues.outcome !== 'reused') {
           if (analyzerJobWaiting('pick-time-grid')) return;
-          if (cues.outcome === 'conflict' && cues.reason === 'The analyzer is busy with pick-time stem separation.') return;
+          if (cues.outcome === 'conflict' && cues.code === 'stems-busy') return;
           backgroundRetries.set(trackId, { row, dbNonce, after: Date.now() + BACKGROUND_RETRY_MS });
           if (backgroundRetries.size > MAX_BACKGROUND_RETRIES) {
             const oldest = backgroundRetries.keys().next().value;
@@ -275,7 +348,7 @@ export async function prepareQueuedWholeBeatGrid(
     }
     if (result.outcome !== 'measured' && result.outcome !== 'reused') {
       if (analyzerJobWaiting('pick-time-grid')) return;
-      if (result.outcome === 'conflict' && result.reason === 'The analyzer is busy with pick-time stem separation.') return;
+      if (result.outcome === 'conflict' && result.code === 'stems-busy') return;
       backgroundRetries.set(trackId, { row, dbNonce, after: Date.now() + BACKGROUND_RETRY_MS });
       if (backgroundRetries.size > MAX_BACKGROUND_RETRIES) {
         const oldest = backgroundRetries.keys().next().value;
@@ -293,12 +366,15 @@ export async function prepareStemPairEvidence(
   stillAdjacent: () => boolean,
   log?: (kind: 'mix' | 'warn', message: string) => void,
 ): Promise<void> {
-  if (preparingPairEvidence || !wholeBeatGridEnabled() || !getDb() || bulkPassRunning()
-      || settings.get().audio.beatGridBackgroundPaused) return;
+  const automaticPrepPaused = () => {
+    const audio = settings.get().audio;
+    return audio.beatGridBackgroundPaused || quietOnlyEnabled(process.env.ANALYZE_QUIET_ONLY, audio);
+  };
+  if (preparingPairEvidence || !wholeBeatGridEnabled() || !getDb() || bulkPassRunning() || automaticPrepPaused()) return;
   const transitions = settings.get().transitions;
   if (transitions.stemsEnabled === false || transitions.stemsStyle !== 'new-style') return;
   const canContinue = () => Date.now() < deadlineMs && stillAdjacent() && !bulkPassRunning()
-    && !settings.get().audio.beatGridBackgroundPaused;
+    && !automaticPrepPaused();
   const cueEligible = (id: string) => {
     const info = getTrackLite(id);
     return info?.bpm != null && info.bpm >= 90 && info.bpm <= 180 && stemBeatsDanceGenres(info.genres);
@@ -318,7 +394,7 @@ export async function prepareStemPairEvidence(
       let row = snapshot(id);
       if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES) continue;
       let grid = savedGridFor(row);
-      if (grid && (!fitCues || row.hasCues || grid.status !== 'ready')) continue;
+      if (grid && (!fitCues || row.hasCurrentCues || grid.status !== 'ready')) continue;
       // Background prep may already own this track. Wait within the prep
       // budget, then reread the row so the pair never repeats completed work.
       while (canContinue() && (preparing || analyzerJobActive('pick-time-stems'))) {
@@ -338,11 +414,13 @@ export async function prepareStemPairEvidence(
         }
       }
       if (fitCues && grid?.status === 'ready' && grid.beatsMs.length >= 64 && grid.downbeatsMs.length >= 8
-          && !snapshot(id)?.hasCues && canContinue()) {
+          && !snapshot(id)?.hasCurrentCues && canContinue()) {
         const started = performance.now();
-        const cues = await prepareStemBeatsCues(id, false, 'pick-time-grid', deadlineMs);
+        const cues = await prepareStemBeatsCues(id, !!snapshot(id)?.hasCues, 'pick-time-grid', deadlineMs);
         if ('cues' in cues) {
           log?.('mix', `Stem Beats cues ready for ${track.title ?? id} (${cues.cues.incoming.length} incoming, ${cues.cues.outgoing.length} outgoing; ${((performance.now() - started) / 1000).toFixed(1)}s, selected pair)`);
+        } else if (cues.outcome === 'failed' || cues.outcome === 'unavailable') {
+          log?.('warn', `Stem Beats cue prep ${cues.outcome} for ${track.title ?? id}: ${cues.reason}`);
         }
       }
     }
@@ -366,7 +444,7 @@ export async function prepareWholeBeatGrid(
   }
   if (preparing) {
     prioritizeAnalyzerJob(job);
-    return { outcome: 'conflict', reason: 'An analysis job is already preparing a grid or cues.' };
+    return { outcome: 'conflict', code: 'grid-busy', reason: 'An analysis job is already preparing a grid or cues.' };
   }
   const before = snapshot(trackId);
   if (!before) return { outcome: 'missing', reason: 'This track is not in the library.' };
@@ -377,13 +455,7 @@ export async function prepareWholeBeatGrid(
 
   preparing = true;
   try {
-    if (!claimAnalyzerJob(job)) {
-      return { outcome: 'conflict', reason: analyzerJobWaiting('pick-time-grid')
-        ? 'The analyzer is reserved for a pick-time grid upgrade.'
-        : analyzerJobActive('pick-time-stems')
-          ? 'The analyzer is busy with pick-time stem separation.'
-          : 'The analyzer is busy with another analysis job.' };
-    }
+    if (!claimAnalyzerJob(job)) return analyzerConflict();
     let answer;
     try {
       answer = await requestWholeBeatGrid(trackId, 'beat_grid', cached?.source, device, path ?? undefined, deadlineMs);
@@ -395,14 +467,16 @@ export async function prepareWholeBeatGrid(
     }
     if (answer?.status !== 'ok') return { outcome: 'failed', reason: 'The analyzer could not measure a whole-track beat grid.' };
     if (cached && sameSource(cached.source, beatGridSourceSchema.safeParse(answer.data?.beat_grid_source).data)) {
-      return isCurrent() ? { outcome: 'reused', grid: cached } : sourceChanged;
+      if (!isCurrent()) return sourceChanged;
+      applyAutomaticTempo(trackId, cached);
+      return { outcome: 'reused', grid: cached };
     }
 
     const parsed = wholeTrackBeatGridSchema.safeParse(answer.data?.whole_beat_grid);
     if (!parsed.success) return { outcome: 'failed', reason: 'The analyzer returned an invalid whole-track beat grid.' };
     const grid = parsed.data;
     if (before.bytes != null && grid.source.bytes !== before.bytes) {
-      return { outcome: 'conflict', reason: `The library records ${before.bytes} bytes and the current stream has ${grid.source.bytes} bytes.` };
+      return { outcome: 'conflict', code: 'size', reason: `The library records ${before.bytes} bytes and the current stream has ${grid.source.bytes} bytes.` };
     }
 
     // The worker fingerprints the exact local copy it measured and rechecks a
@@ -422,8 +496,10 @@ export async function prepareWholeBeatGrid(
           model_sha256 = excluded.model_sha256, measured_at = excluded.measured_at`)
         .run(trackId, revision, gridBlob, grid.status, grid.source.bytes, grid.model, grid.modelSha256, measuredAt);
       db.prepare('DELETE FROM stem_beats_cues WHERE track_id = ?').run(trackId);
+      applyAutomaticTempo(trackId, grid);
       return true;
     }).immediate();
+    if (savedGrid) requestBeatGridCoverageRefresh();
     const measuredDevice = answer.data?.beat_grid_device;
     const fallbackReason = answer.data?.beat_grid_fallback_reason;
     return savedGrid ? {
@@ -443,7 +519,7 @@ const stemBeatsCueSchema = z.object({
   strength: z.number().nonnegative(),
   reason: z.enum(['opening', 'ending']),
   barNumber: z.number().int().nonnegative().optional(),
-  timingSource: z.literal('fitted-grid'),
+  timingSource: z.enum(['fitted-grid', 'opening-grid']),
   timingValidated: z.boolean().optional(),
   phraseBars: z.union([z.literal(8), z.literal(16)]).optional(),
   phraseStartSeconds: z.number().min(0).max(1200).optional(),
@@ -453,6 +529,10 @@ const stemBeatsCuesSchema = z.object({
   incoming: z.array(stemBeatsCueSchema).max(8),
   outgoing: z.array(stemBeatsCueSchema).max(8),
 });
+// Existing cues still belong to the same recording and grid. Keep them usable
+// until an operator explicitly refreshes them under the newer fitting policy.
+const storedStemBeatsCuesSchema = stemBeatsCuesSchema.extend({ cuePolicy: z.union([z.literal(2), z.literal(3)]).optional() });
+
 export function cachedStemBeatsCues(trackId: string) {
   if (!wholeBeatGridEnabled() || !getDb()) return null;
   const row = snapshot(trackId);
@@ -462,7 +542,7 @@ export function cachedStemBeatsCues(trackId: string) {
     'SELECT cues_json FROM stem_beats_cues WHERE track_id = ? AND grid_revision = ? AND json_valid(cues_json)',
   ).pluck().get(trackId, row.revision);
   if (typeof saved !== 'string') return null;
-  const parsed = stemBeatsCuesSchema.safeParse(JSON.parse(saved));
+  const parsed = storedStemBeatsCuesSchema.safeParse(JSON.parse(saved));
   return parsed.success ? { grid, revision: row.revision, cues: parsed.data } : null;
 }
 
@@ -493,7 +573,7 @@ export function listStemBeatsCandidates() {
     let cues: z.infer<typeof stemBeatsCuesSchema> | null = null;
     try {
       if (grid?.status === 'ready' && row.revision && row.cuesJson) {
-        const parsed = stemBeatsCuesSchema.safeParse(JSON.parse(row.cuesJson));
+        const parsed = storedStemBeatsCuesSchema.safeParse(JSON.parse(row.cuesJson));
         if (parsed.success) cues = parsed.data;
       }
     } catch { /* malformed cue evidence is unscanned */ }
@@ -511,7 +591,8 @@ export function listStemBeatsCandidates() {
 
 type StemBeatsCuePreparation =
   | { outcome: 'measured' | 'reused'; cues: z.infer<typeof stemBeatsCuesSchema> }
-  | { outcome: 'missing' | 'unavailable' | 'conflict' | 'failed'; reason: string };
+  | Extract<Preparation, { outcome: 'conflict' }>
+  | { outcome: 'missing' | 'unavailable' | 'failed'; reason: string };
 
 export async function prepareStemBeatsCues(
   trackId: string,
@@ -526,13 +607,13 @@ export async function prepareStemBeatsCues(
   }
   if (preparing) {
     prioritizeAnalyzerJob(job);
-    return { outcome: 'conflict', reason: 'An analysis job is already preparing a grid or cues.' };
+    return { outcome: 'conflict', code: 'grid-busy', reason: 'An analysis job is already preparing a grid or cues.' };
   }
   const before = snapshot(trackId);
   if (!before) return { outcome: 'missing', reason: 'This track is not in the library.' };
   const grid = savedGridFor(before);
   if (!grid || !before.revision) {
-    return { outcome: 'conflict', reason: 'Prepare a current whole-track beat grid first.' };
+    return { outcome: 'conflict', code: 'changed', reason: 'Prepare a current whole-track beat grid first.' };
   }
 
   const dbNonce = getDbNonce();
@@ -541,14 +622,7 @@ export async function prepareStemBeatsCues(
   preparing = true;
   if (!claimAnalyzerJob(job)) {
     preparing = false;
-    return {
-      outcome: 'conflict',
-      reason: analyzerJobWaiting('pick-time-grid')
-        ? 'The analyzer is reserved for a pick-time grid upgrade.'
-        : analyzerJobActive('pick-time-stems')
-          ? 'The analyzer is busy with pick-time stem separation.'
-          : 'The analyzer is busy with another analysis job.',
-    };
+    return analyzerConflict();
   }
   try {
     const saved = requireDb().prepare(
@@ -556,7 +630,7 @@ export async function prepareStemBeatsCues(
     ).pluck().get(trackId, revision);
     // Check the current raw stream as a same-size replacement can precede the library scan.
     if (!refresh && typeof saved === 'string') {
-      const stored = stemBeatsCuesSchema.safeParse(JSON.parse(saved));
+      const stored = storedStemBeatsCuesSchema.safeParse(JSON.parse(saved));
       if (stored.success) {
         const verified = await requestWholeBeatGrid(trackId, 'beat_grid_source', undefined, undefined, undefined, deadlineMs);
         if (verified?.status !== 'ok') return { outcome: 'failed', reason: 'Could not verify the current recording.' };
@@ -565,19 +639,31 @@ export async function prepareStemBeatsCues(
       }
     }
 
-    const answer = await requestStemBeatsCues(trackId, grid, deadlineMs);
+    const answer = await requestStemBeatsCues(trackId, grid, deadlineMs)
+      .catch((error: unknown) => ({
+        status: 'failed' as const,
+        reason: error instanceof Error ? error.message : 'Unknown request error',
+      }));
+    const detail = answer?.reason?.replace(/https?:\/\/[^\s"'<>]+/gi, '[stream URL]')
+      .replace(/\s+/g, ' ').trim().slice(0, 240);
     if (answer?.status === 'unavailable') {
-      return { outcome: 'unavailable', reason: 'Stem Beats cue fitting is unavailable on the analyzer.' };
+      return { outcome: 'unavailable', reason: detail || 'Stem Beats cue fitting is unavailable on the analyzer.' };
+    }
+    if (answer?.status !== 'ok') {
+      return { outcome: 'failed', reason: detail ? `Analyzer cue request failed: ${detail}` : 'Analyzer returned no successful cue result.' };
     }
     const parsed = stemBeatsCuesSchema.safeParse(answer?.data?.stem_beats_cues);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      return { outcome: 'failed', reason: `Analyzer returned invalid cue data at ${issue?.path.join('.') || 'cue result'} (${issue?.code ?? 'invalid'}).` };
+    }
     const duration = grid.durationMs / 1000;
-    if (answer?.status !== 'ok' || !parsed.success
-      || parsed.data.incoming.some(cue => cue.reason !== 'opening' || cue.sourceSeconds >= duration
+    if (parsed.data.incoming.some(cue => cue.reason !== 'opening' || cue.sourceSeconds >= duration
         || (cue.phraseStartSeconds != null && cue.phraseStartSeconds > cue.sourceSeconds))
       || parsed.data.outgoing.some(cue => cue.reason !== 'ending' || cue.sourceSeconds < duration / 2
         || cue.phraseEndSeconds == null || cue.phraseEndSeconds <= cue.sourceSeconds
         || cue.phraseEndSeconds > duration + 0.001)) {
-      return { outcome: 'failed', reason: 'The analyzer could not fit cues to the saved grid.' };
+      return { outcome: 'failed', reason: 'Analyzer cue timing falls outside the saved grid or its phrase bounds.' };
     }
     const verified = await requestWholeBeatGrid(trackId, 'beat_grid_source', undefined, undefined, undefined, deadlineMs);
     if (verified?.status !== 'ok') return { outcome: 'failed', reason: 'Could not verify the current recording.' };
@@ -587,7 +673,7 @@ export async function prepareStemBeatsCues(
       if (!isCurrent()) return false;
       db.prepare(`INSERT INTO stem_beats_cues (track_id, grid_revision, cues_json) VALUES (?, ?, ?)
         ON CONFLICT(track_id) DO UPDATE SET grid_revision = excluded.grid_revision, cues_json = excluded.cues_json`)
-        .run(trackId, revision, JSON.stringify(parsed.data));
+        .run(trackId, revision, JSON.stringify({ ...parsed.data, cuePolicy: 3 }));
       return true;
     }).immediate();
     return savedCues ? { outcome: 'measured', cues: parsed.data } : sourceChanged;

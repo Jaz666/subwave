@@ -2,19 +2,17 @@
 
 ## Implementation status
 
-**Implementation is complete in the PR worktree.** The opt-in setting, worker
-cache lookup, publication and budget accounting are present for both New
-Style features, along with style-scoped dry runs, confirmation and cleanup.
-The shared mutation gate spans controller, tagger and analyzer processes. The
-operator confirmed the first New Style window was cached. Automated checks,
-warm-hit/reuse validation, and live station audition remain pending; the
-implementation changes are currently uncommitted in the PR worktree.
+The opt-in setting, confirmation dialog, worker cache lookup, publication and
+budget accounting are in the PR worktree, along with style-scoped dry runs,
+confirmation and cleanup. The shared gate runs in the controller, tagger and
+analyzer on the station state volume. Update the controller and analyzer
+together so an analyzer request that outlives its HTTP caller retains its
+lease. Live station audition is pending.
 
 ## Checkout verified on 10 December 2026
 
 [Jaz666/subwave PR #12](https://github.com/Jaz666/subwave/pull/12) is open at
-`eac2b04a6` before the cache implementation changes. Those implementation
-changes are uncommitted in the PR worktree. The station checkout is still on
+`eac2b04a6`, the clean handover checkout. The station checkout is still on
 `test-station/rebuilt-20261207` at `399e1cdff` with local edits and the scratch
 artifact listed in the handover. Use the PR worktree for implementation.
 
@@ -104,7 +102,7 @@ Legacy backfill headroom should account for the shared total.
 ## Cleanup and mount identity
 
 - Add an admin dry run and explicit apply to the stem-cache settings. Offer
-  rarely played tracks and a style-wide cleanup in the selected style.
+  rarely played tracks and a style-wide cleanup for the inactive saved style.
   Offer stale source/grid windows for New Style. Use existing play-history
   facts with a stated cutoff, independent of the composite prefetch score.
   Compare stale windows with current verified source/revision evidence.
@@ -139,20 +137,20 @@ Legacy backfill headroom should account for the shared total.
   retain the existing journal reconciliation for partial or interrupted
   removals. Coordinate Legacy render reads with apply as well.
 
-## Validation and acceptance still to complete
+## Implementation order and checks
 
-1. Verify root identity, entry naming and shared accounting: snapshot
-   migration, journal reconciliation, Legacy sizing, sweep exclusions and
-   unchanged orphan enumeration.
-2. Verify both New Style flows: cold misses, warm hits, one-side hits and
-   distinct keys for model, source, grid revision, role, bounds and original
-   edge. Exercise incomplete entries, budget exhaustion, competing writers and
-   a root swap between staging and publish.
-3. Verify the opt-in setting/dialog and dry-run/apply cleanup routes. Exercise
-   a stale dry run, active analysis or writer, remount, unexpected files and
-   symlinks; confirm active previews and feature-owned files survive.
-4. Run controller and web checks through repository scripts. Use a disposable
-   stems root for deletion and mount-swap checks. Audition both New Style flows
-   with retention disabled, a cold cache and a warm cache. Measure hit
-   preparation time and confirm the Mixing Desk remains usable after explicit
-   cleanup. Whole-grid listening acceptance stays open.
+1. Add root identity, entry naming and shared accounting first. Check
+   snapshot migration, journal reconciliation, Legacy sizing, sweep
+   exclusions and unchanged orphan enumeration.
+2. Wire both New Style flows into the shared cache. Check cold misses, hits,
+   one-side hits and distinct keys for model, source, grid revision, role,
+   bounds and original edge. Exercise incomplete entries, budget exhaustion,
+   competing writers and a root swap between staging and publish.
+3. Wire the opt-in toggle and dialog, then add the dry-run/apply routes and confirmations. Exercise a stale dry run,
+   an active analysis or writer, a remount, unexpected files and symlinks,
+   and confirm that active previews and feature-owned files survive.
+4. Run controller and web checks through the repository scripts. Use a
+   disposable stems root for deletion and mount-swap tests. Audition both
+   New Style flows with retention disabled, a cold cache and a warm cache.
+   Measure hit preparation time and confirm the Mixing Desk stays usable
+   after explicit cache cleanup. Whole-grid listening acceptance stays open.

@@ -7,13 +7,21 @@ import { liveStemBeatsTiming, planStemBeatsTempo, type StemBeatsTempoMode } from
 
 export function planStemBeatsPair(
   outgoingId: string, incomingId: string, occurrence = JSON.stringify([outgoingId, incomingId]),
+  requireCurrentPolicy = false,
+  options: { incomingTrimStartSec?: number | null } = {},
 ) {
   if (!outgoingId || !incomingId || outgoingId === incomingId) return { outcome: 'unavailable' as const };
   const outgoing = cachedStemBeatsCues(outgoingId);
   const incoming = cachedStemBeatsCues(incomingId);
   if (!outgoing || !incoming) return { outcome: 'missing-cues' as const };
+  if (requireCurrentPolicy && (outgoing.cues.cuePolicy !== 3 || incoming.cues.cuePolicy !== 3)) {
+    return { outcome: 'stale-cues' as const };
+  }
   const outCues = outgoing.cues.outgoing.filter(cue => cue.timingValidated !== false);
-  const inCues = incoming.cues.incoming.filter(cue => cue.timingValidated !== false);
+  const incomingTrimStartSec = options.incomingTrimStartSec ?? 0;
+  if (!Number.isFinite(incomingTrimStartSec) || incomingTrimStartSec < 0) return { outcome: 'unavailable' as const };
+  const inCues = incoming.cues.incoming.filter(cue => cue.timingValidated !== false
+    && cue.sourceSeconds >= incomingTrimStartSec);
   if (!outCues.length || !inCues.length) return { outcome: 'no-cues' as const };
   const outGridDuration = outgoing.grid.durationMs / 1000;
   // Grid durations are rounded milliseconds. Use the last definite sample
@@ -39,6 +47,10 @@ export function planStemBeatsPair(
         if (start < 0 || lastBeatMs === undefined || lastBeatMs >= outCue.sourceSeconds * 1000) continue;
       }
       const { tempo, timing } = fitted;
+      // `incomingResumeSample` becomes the successor's cue-in after the clip.
+      // Keep that source position beyond the silence trim as well as the cue
+      // used to place incoming stems inside the rendered clip.
+      if (timing.incomingResumeSample / timing.sampleRate < incomingTrimStartSec) continue;
       const rampEnd = timing.outgoingRamp?.endFrame
         ?? outCue.sourceSeconds * timing.sampleRate - timing.outgoingStartSample;
       const stretch = Math.max(Math.abs(tempo.outgoingRate - 1), Math.abs(tempo.incomingRate - 1));

@@ -75,6 +75,7 @@ type BlendOptions = {
   outCapped?: boolean;
   outTrimEndSec?: number | null;
   inHeadTrimmed?: boolean;
+  inTrimStartSec?: number | null;
   pairStillAdjacent?: () => boolean;
   log?: (message: string) => void;
 };
@@ -92,7 +93,8 @@ async function renderRegularBlend(
     const outGrid = cachedWholeBeatGridEvidence(outTrack.id);
     const inGrid = cachedWholeBeatGridEvidence(inTrack.id);
     const plan = sides && outGrid && inGrid
-      ? planRegularStemBlend(sides.out, sides.inn, outGrid.grid, inGrid.grid, opts.outTrimEndSec)
+      ? planRegularStemBlend(sides.out, sides.inn, outGrid.grid, inGrid.grid,
+        opts.outTrimEndSec, opts.inTrimStartSec)
       : null;
     return plan && {
       ...plan,
@@ -180,15 +182,14 @@ export async function maybeRenderBlend(
   if (!settings.getEffectivePersona()?.djMode) return miss('DJ mode is disabled');
   if (!outTrack?.id || !inTrack?.id) return miss('track identity is missing');
   if (opts.outCapped) return miss('the outgoing track is capped or cut at a show boundary');
-  // Dead-air trim veto (music/silence-trim.ts). The incoming head is
-  // unconditional: the clip is rendered from the successor's head window starting
-  // at zero, so a trimmed leading blank would be baked into the seam.
-  if (opts.inHeadTrimmed) return miss('the incoming head has a silence trim');
+  const newStyle = s.transitions.stemsStyle === 'new-style';
+  // Legacy uses its fixed cached head window from sample zero. New Style can
+  // begin on a complete downbeat after the incoming silence trim.
+  if (!newStyle && opts.inHeadTrimmed) return miss('the incoming head has a silence trim');
   // A bulk pass holds the single-flight analyzer worker for minutes; a render would
   // only time out behind it. The pidfile is that pass's own lock.
   if (bulkPassRunning()) return miss('a library analysis pass is running');
 
-  const newStyle = s.transitions.stemsStyle === 'new-style';
   if (remainingSec == null) return miss('the handoff clock is unknown');
   const windowMs = Math.floor((remainingSec - HARD_DEADLINE_SEC - 5) * 1000);
   if (windowMs < (newStyle ? 20_000 : 3000)) return miss('the render deadline is too close');

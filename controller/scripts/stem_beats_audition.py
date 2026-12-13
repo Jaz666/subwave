@@ -127,7 +127,30 @@ def _render_regular(req):
     return {"ok": True, "path": output, "clip_sec": frames / SR}
 
 
-def _mix_beats(outgoing, incoming, timing, style, out_level, in_level):
+def _short_exchange_drum_ramp(outgoing, incoming, entry, handover, period, out_level, in_level):
+    """Bring the incoming beat in earlier when it would otherwise arrive on its own."""
+    eight_beats = round(8 * period * SR)
+    if handover - entry < eight_beats:
+        return 4
+
+    # Read the last bar of the outgoing tail and the two bars the incoming
+    # drums would fade across, after deck gain but before the exchange envelopes.
+    tail = slice(handover - round(4 * period * SR), handover)
+    opening = slice(handover - entry - eight_beats, handover - entry)
+    tail_power = sum(np.mean(stem[:, tail] ** 2) for stem in outgoing.values()) * out_level ** 2
+    drum_power = np.mean(incoming["drums"][:, opening] ** 2) * in_level ** 2
+    backing_power = sum(np.mean(incoming[name][:, opening] ** 2)
+                        for name in ("bass", "other", "vocals")) * in_level ** 2
+    # A quiet tail (below -26 dBFS), a clear drum step (at least 8 dB),
+    # and drums carrying more than 80% of the incoming stem power.
+    if (tail_power < 10 ** (-26 / 10)
+            and drum_power >= 10 ** (8 / 10) * tail_power
+            and drum_power > 4 * backing_power):
+        return 8
+    return 4
+
+
+def _mix_beats(outgoing, incoming, timing, style, out_level, in_level, drum_ramp):
     """The live Sub/Beats stem envelopes, on the planned render clock."""
     if style not in ("long-blend", "short-exchange", "bass-swap", "drums-first"):
         raise ValueError("Unknown Stem Beats mix style")
@@ -135,11 +158,9 @@ def _mix_beats(outgoing, incoming, timing, style, out_level, in_level):
     entry = timing["incomingEntryFrame"]
     out_end = timing["outgoingEndFrame"]
     arrival = timing["handoverFrame"] / SR
-    period = timing.get("tempoPeriodSeconds")
-    if not isinstance(period, (int, float)) or not np.isfinite(period) or period <= 0:
-        raise ValueError("Invalid Stem Beats beat period")
+    period = timing["tempoPeriodSeconds"]
     time_sec = np.arange(frames) / SR
-    cross_start = max(entry / SR, arrival - (32 if style == "drums-first" else 4) * period)
+    cross_start = max(entry / SR, arrival - drum_ramp * period)
     rhythm = np.clip((time_sec - cross_start) / (arrival - cross_start), 0, 1)
     exchange_beats = 1 if style == "bass-swap" else 4
     exchange = np.clip((time_sec - arrival) / (exchange_beats * period) + .5, 0, 1)
@@ -220,6 +241,9 @@ def render(req):
             or not 0 < resume <= 120 * SR or frames > 120 * SR
             or not isinstance(output, str) or not Path(output).is_absolute()):
         raise ValueError("Stem Beats audition plan is outside supported bounds")
+    period = timing.get("tempoPeriodSeconds")
+    if not isinstance(period, (int, float)) or not np.isfinite(period) or period <= 0:
+        raise ValueError("Invalid Stem Beats beat period")
     _check_workspace(output, out_spec, in_spec)
     out_ramp = timing.get("outgoingRamp")
     out_source = out_spec.get("endSample") - out_spec.get("startSample")
@@ -281,6 +305,10 @@ def render(req):
                                  end=frames / SR, rate=1., period=timing["tempoPeriodSeconds"]))
         if vocal["status"] == "conflict":
             raise ValueError(vocal["reason"])
+        style = req.get("mix_style")
+        drum_ramp = 32 if style == "drums-first" else 4
+        if style == "short-exchange":
+            drum_ramp = _short_exchange_drum_ramp(outgoing, warped_in, entry, handover, period, out_level, in_level)
         spacing = req.get("vocal_spacing")
         if spacing is not None:
             start, end = (round(spacing[key] * SR) for key in ("startSec", "endSec"))
@@ -294,7 +322,7 @@ def render(req):
                 outgoing["vocals"] = vocals
         if req.get("brightness") is True:
             _apply_brightness(outgoing, out_end, timing.get("tempoPeriodSeconds"))
-        mix = _mix_beats(outgoing, warped_in, timing, req.get("mix_style"), out_level, in_level)
+        mix = _mix_beats(outgoing, warped_in, timing, style, out_level, in_level, drum_ramp)
         _apply_seam_guards(mix, out_spec, in_spec, timing, out_level, in_level)
         with Path(output).open("xb") as file:
             sf.write(file, mix.T, SR, subtype="FLOAT", format="WAV")
@@ -303,4 +331,4 @@ def render(req):
         for name, audio in (("lead.wav", mix[:, :entry + seam]), ("entry.wav", mix[:, entry:])):
             with Path(output).with_name(name).open("xb") as file:
                 sf.write(file, audio.T, SR, subtype="FLOAT", format="WAV")
-    return {"ok": True, "path": output, "clip_sec": frames / SR, "vocal": vocal}
+    return {"ok": True, "path": output, "clip_sec": frames / SR, "vocal": vocal, "drum_ramp_beats": drum_ramp}

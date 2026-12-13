@@ -6,8 +6,8 @@ import { STEM_NAMES, stemStages, type StemTransition } from './stem-preview';
 import { StemWaveformRow } from './StemWaveformRow';
 import styles from './NowPlayingWaveform.module.css';
 
-export function LiveStemPreview({transition, startAt, nowMs, adminFetch, colors, outgoing, incoming}: {
-  transition: StemTransition; startAt: number | null; nowMs: number; adminFetch: AdminFetch;
+export function LiveStemPreview({transition, startAt, nowMs, syncOffsetMs, adminFetch, colors, outgoing, incoming}: {
+  transition: StemTransition; startAt: number | null; nowMs: number; syncOffsetMs: number; adminFetch: AdminFetch;
   colors: {current:string;next:string}; outgoing: string; incoming: string;
 }) {
   const chart = useRef<HTMLDivElement>(null);
@@ -19,12 +19,12 @@ export function LiveStemPreview({transition, startAt, nowMs, adminFetch, colors,
     if (startAt == null) return;
     let frame = 0;
     const tick = () => {
-      chart.current?.style.setProperty('--stem-progress',`${Math.max(0,Math.min(100,(Date.now()-startAt)/1000/duration*100))}%`);
+      chart.current?.style.setProperty('--stem-progress',`${Math.max(0,Math.min(100,(Date.now()+syncOffsetMs-startAt)/1000/duration*100))}%`);
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  },[startAt,duration]);
+  },[startAt,duration,syncOffsetMs]);
 
   const gain = (side: 'outgoing' | 'incoming') => {
     const db = transition.gainsDb?.[side === 'outgoing' ? 0 : 1]
@@ -41,8 +41,6 @@ export function LiveStemPreview({transition, startAt, nowMs, adminFetch, colors,
       <span className={styles.expandedDuration}>{position == null ? '' : position < 0 ? 'Prepared · '
         : position >= duration ? 'Completed · ' : `${position.toFixed(0)}s / `}{duration.toFixed(1)}s</span>
     </div>
-    <p className={styles.sourceNote}>Waveform height follows predicted mix volume and track gain. Detail boosted per stem · not a live level meter.
-      {!transition.timing && !transition.regular && !transition.legacyTiming && ' Regular blend timing is estimated.'}</p>
     <div className={styles.stageLegend}>
       {markers.map(stage => <span key={stage.label}>{stage.at.toFixed(1)}s {stage.label}</span>)}
     </div>

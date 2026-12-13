@@ -44,6 +44,7 @@ interface AnalyzeBody {
   stems_dir?: string;
   stems_require_marker?: boolean;
   stems_windows?: string[];
+  stems_device?: 'cpu';
   stem_beats_window?: { destination: string; side: 'head' | 'tail'; startSample: number; endSample: number };
   stem_beats_audition?: { outgoing: { startSample: number; endSample: number }; output: string };
 }
@@ -251,6 +252,7 @@ test('a held pick with both grids gets head and tail stems, a stems_at stamp and
   assert.equal(result.ran && result.ok, true);
   assert.deepEqual(analyzedIds(), ['p1']);
   const req = seen.analyze[0];
+  assert.equal(req.stems_device, 'cpu');
   assert.deepEqual(req.facets, ['stems'], 'the stems facet alone: no CLAP, head or loudness');
   assert.equal(req.complete, true);
   assert.equal(req.stems_require_marker, true);
@@ -872,7 +874,7 @@ test('vetoes: nothing reaches the worker or Navidrome', async () => {
 
 test('a cold-cache Regular Stem Blend renders its exact source windows and discards a swapped pair', async () => {
   await settings.update({
-    audio: { wholeTrackBeatGrids: true },
+    audio: { wholeTrackBeatGrids: true, beatGridPickTimeDevice: 'cpu' },
     transitions: { stemsStyle: 'new-style', newStyleStemBlends: true },
   });
   const putGrid = db.requireDb().prepare(
@@ -899,6 +901,8 @@ test('a cold-cache Regular Stem Blend renders its exact source windows and disca
   assert.ok(clip);
   assert.deepEqual([clip.outCueSec, clip.inCueSec, clip.clipSec], [164.3, 15.7, 16]);
   const [tail, head, render] = seen.analyze.slice(start);
+  assert.equal(tail.stems_device, 'cpu');
+  assert.equal(head.stems_device, 'cpu');
   assert.deepEqual(tail.stem_beats_window, {
     destination: tail.stem_beats_window?.destination, side: 'tail',
     source, startSample: 164 * 44100, endSample: 180 * 44100,
@@ -912,12 +916,23 @@ test('a cold-cache Regular Stem Blend renders its exact source windows and disca
   assert.ok(clip.preview);
   assert.equal(existsSync(path.join(clip.preview.directory, '.stem-beats-preview.json')), true);
 
+  await settings.update({ audio: { beatGridPickTimeDevice: 'gpu', analyzeQuietOnly: true } });
+  try {
+    const before = seen.analyze.length;
+    assert.equal(await stemBlend.maybeRenderBlend(out, inn, 300), null);
+    assert.equal(seen.analyze.length, before, 'quiet-only skips automatic GPU extraction');
+  } finally {
+    await settings.update({ audio: { analyzeQuietOnly: false } });
+  }
+
   let adjacent = true;
   let requests = 0;
+  const gpuStart = seen.analyze.length;
   onWorkerStart = () => { if (++requests === 3) adjacent = false; };
   try {
     assert.equal(await stemBlend.maybeRenderBlend(out, inn, 300, { pairStillAdjacent: () => adjacent }), null);
     assert.equal(requests, 3);
+    assert.equal(seen.analyze[gpuStart]?.stems_device, undefined, 'GPU uses the analyzer preference');
     assert.deepEqual(readdirSync(path.dirname(clip.clipPath)), [path.basename(clip.clipPath)]);
   } finally {
     onWorkerStart = null;

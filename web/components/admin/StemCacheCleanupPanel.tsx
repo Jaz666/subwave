@@ -15,7 +15,7 @@ type Choice = 'all' | 'rarely-played' | 'stale';
 type Preview = { id: string; style: Style; choice: Choice; count: number; bytes: number };
 type Result = { removed: number; freedBytes: number; error?: string };
 
-export default function StemCacheCleanupPanel({ style, savedStyle }: { style: Style; savedStyle?: Style }) {
+export default function StemCacheCleanupPanel({ style }: { style: Style }) {
   const { adminFetch, needsAuth, hydrated } = useAdminAuth();
   const queries = useQueryClient();
   const [choice, setChoice] = useState<Choice>('all');
@@ -25,7 +25,7 @@ export default function StemCacheCleanupPanel({ style, savedStyle }: { style: St
   const [busy, setBusy] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [acknowledging, setAcknowledging] = useState(false);
-  const canRun = style === savedStyle && hydrated && !needsAuth;
+  const canRun = hydrated && !needsAuth;
   const entryLabel = style === 'legacy' ? 'track caches' : 'stem windows';
 
   function post<T>(action: string, body: object) {
@@ -73,7 +73,6 @@ export default function StemCacheCleanupPanel({ style, savedStyle }: { style: St
           setPreview(await post<Preview>('preview', { style, choice }));
         })}>Run dry run</Btn>
       </div>
-      {style !== savedStyle && <p className="mt-2 text-sm text-muted">Save the stem style to run cleanup.</p>}
       <div className="mt-3 grid gap-2 text-sm" aria-live="polite">
         {busy && <p>Working on the cache…</p>}
         {error && <p role="alert">{error}</p>}

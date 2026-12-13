@@ -16,18 +16,34 @@ export function waveformSnapPosition(elapsedSeconds: number) {
   return { snappedSeconds, playheadPercent: 25 + (elapsed - snappedSeconds) / 30 * 50 };
 }
 
+/** Keep the outgoing source visible through the crossfade after the next item is stamped. */
+export function finishedTrackSpan(startedAt: number, nextStartedAt: number, sourceSpan: number, overlapSec = 0) {
+  if (!(startedAt > 0) || !(nextStartedAt > startedAt) || !(sourceSpan > 0)) return Math.max(0, sourceSpan);
+  return Math.min(sourceSpan, (nextStartedAt - startedAt) / 1000 + Math.max(0, overlapSec));
+}
+
+/** Track rows overlap by their outgoing crossfade so the next marker stays on its air time. */
+export function trackLayoutSpan(span: number, overlapSec = 0) {
+  return Math.max(0, span - Math.max(0, overlapSec));
+}
+
 /** Sub/Beats metadata changes at incoming entry, inside the rendered clip. */
 export function stemTransitionWindow(
-  stem: { kind: 'stem-beats' | 'stem-blend'; durationSec: number; incomingAtSec: number; incomingAiredAt?: string; markerOffsetSec?: number },
+  stem: { kind: 'stem-beats' | 'stem-blend'; durationSec: number; incomingAtSec: number; clipAiredAt?: string; incomingAiredAt?: string; markerOffsetSec?: number; forecastOffsetSec?: number },
   forecastAt: number | undefined,
   leadMs: number,
 ) {
+  const liveClip = Date.parse(stem.clipAiredAt ?? '');
   const liveEntry = Date.parse(stem.incomingAiredAt ?? '');
-  const entryAt = Number.isFinite(liveEntry) ? liveEntry + Math.max(0, leadMs) : forecastAt;
-  if (entryAt == null || !Number.isFinite(entryAt) || !(stem.durationSec > 0)) return null;
-  const offset = stem.markerOffsetSec ?? (stem.kind === 'stem-beats' ? stem.incomingAtSec : stem.durationSec);
-  const startAt = entryAt - offset * 1000;
-  return { startAt, endAt: startAt + stem.durationSec * 1000 };
+  // The queue forecast is the start of the rendered file. An observed
+  // incoming entry is a different boundary inside that file.
+  const listenerDelay = Math.max(0, leadMs);
+  const startAt = Number.isFinite(liveClip) ? liveClip + listenerDelay
+    : Number.isFinite(liveEntry) ? liveEntry + listenerDelay - (stem.markerOffsetSec ?? stem.incomingAtSec) * 1000
+    : forecastAt == null ? undefined : forecastAt - (stem.forecastOffsetSec ?? 0) * 1000;
+  if (startAt == null || !Number.isFinite(startAt) || !(stem.durationSec > 0)) return null;
+  return { startAt, endAt: startAt + stem.durationSec * 1000,
+    confirmed: Number.isFinite(liveClip) || Number.isFinite(liveEntry) };
 }
 
 /** The forecast is live-edge time; the deck follows the listener's buffer. */
@@ -44,4 +60,11 @@ export function queuedTransition(state: StationState, currentId: string | undefi
     label: label || 'Transition pending',
     armed: !!label,
   };
+}
+
+/** Rendered clips have their own file origin. Beat ticks still use the song clock. */
+export function segmentOffsets(sourceIn: number, clip?: 'entry' | 'lead', entrySeconds = 0) {
+  if (clip === 'entry') return { fileStart: 0, gridStart: sourceIn - entrySeconds };
+  if (clip === 'lead') return { fileStart: 0, gridStart: sourceIn };
+  return { fileStart: sourceIn, gridStart: sourceIn };
 }

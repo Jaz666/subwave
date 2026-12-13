@@ -2,6 +2,8 @@ import { claimStemCacheGate } from './stem-cache-gate.js';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { get as getSettings } from '../settings/store.js';
+import { quietOnlyEnabled } from './analyze-quiet-pure.js';
 import { beatGridSourceSchema } from '../schemas/beat-grid.js';
 import { requestStemBeatsWindow, type StemBeatsWindowRequest } from './analyzer.js';
 import * as stemCache from './stem-cache.js';
@@ -106,7 +108,9 @@ export async function withVerifiedStemWindows<T>(
   use: UseWindows<T>,
   options: { retainOnSuccess?: boolean; cacheFeature?: WindowCacheKey['feature'] } = {},
 ): Promise<T> {
-  const evidenceCurrent = () => Date.now() < deadlineMs && stillCurrent();
+  const quietOnly = () => quietOnlyEnabled(process.env.ANALYZE_QUIET_ONLY, getSettings().audio);
+  if (quietOnly()) throw new Error('Quiet-only analysis is on. Pick-time stem extraction is paused.');
+  const evidenceCurrent = () => Date.now() < deadlineMs && !quietOnly() && stillCurrent();
   if (extracting) throw new Error('A stem window extraction is already running.');
   const release = claimStemCacheGate();
   if (!release) throw new Error('Stem cache cleanup is running.');
