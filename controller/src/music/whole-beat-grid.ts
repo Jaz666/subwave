@@ -210,6 +210,10 @@ function firstQueuedGridUpgrade(
   return tracks.find(track => {
     if (!track?.id || !track.duration || track.duration < 0 || track.duration > MAX_BACKGROUND_TRACK_SEC) return false;
     const row = snapshot(track.id);
+    // Reconcile accepts tag-edited replacements without discarding measurements.
+    // A changed file size makes savedGridFor return null, so the queued track
+    // naturally enters this pick-time upgrade path; cue fitting follows the
+    // refreshed grid below when the corrected BPM and genres still qualify.
     if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES || savedGridFor(row)) return false;
     const retry = backgroundRetries.get(track.id);
     return !(retry && retry.dbNonce === dbNonce && sameSnapshot(retry.row, row) && Date.now() < retry.after);

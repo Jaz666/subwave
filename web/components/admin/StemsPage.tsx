@@ -2,10 +2,11 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { AudioLines, Disc3, Settings2, type LucideIcon } from 'lucide-react';
+import { AudioLines, Disc3, Pause, Play, RefreshCw, Settings2, type LucideIcon } from 'lucide-react';
 import { adminJson, useAdminQuery } from '../../lib/admin-query';
 import { useAdminAuth } from '../../lib/adminAuth';
 import { Button } from '../ui/button';
+import { V3AlertDialog } from '../ui/alert-dialog';
 import { settingsHref } from './settings/settings-link';
 import { settingsKeys } from './settings/queries';
 import StemBeatsCueReadyList, { type StemBeatsCandidate } from './StemBeatsCueReadyList';
@@ -89,22 +90,60 @@ export default function StemsPage() {
   const outgoingRows = scannedRows.filter(item => item.outgoingReady).length;
   const bothRows = scannedRows.filter(item => item.incomingReady && item.outgoingReady).length;
   const noCueRows = scannedRows.length - scannedRows.filter(item => item.incomingReady || item.outgoingReady).length;
-  const [cancelBusy, setCancelBusy] = useState(false);
-  const [cancelError, setCancelError] = useState('');
+  const [bulkRescanOpen, setBulkRescanOpen] = useState(false);
+  const [bulkRescanBusy, setBulkRescanBusy] = useState(false);
+  const [jobControlBusy, setJobControlBusy] = useState(false);
+  const [jobControlAction, setJobControlAction] = useState<'pause' | 'resume' | 'cancel' | null>(null);
+  const [jobControlError, setJobControlError] = useState('');
 
   const refreshAfterSelection = async () => {
     await Promise.all([grids.refetch(), candidates.refetch()]);
   };
   const cancelJob = async () => {
-    setCancelBusy(true);
-    setCancelError('');
+    setJobControlBusy(true);
+    setJobControlAction('cancel');
+    setJobControlError('');
     try {
       await adminJson(adminFetch, '/library/beat-grids/cancel', { method: 'POST' });
       await grids.refetch();
     } catch (reason) {
-      setCancelError(reason instanceof Error ? reason.message : 'The job could not be cancelled.');
+      setJobControlError(reason instanceof Error ? reason.message : 'The job could not be cancelled.');
     } finally {
-      setCancelBusy(false);
+      setJobControlBusy(false);
+      setJobControlAction(null);
+    }
+  };
+  const setJobPaused = async (paused: boolean) => {
+    setJobControlBusy(true);
+    setJobControlAction(paused ? 'pause' : 'resume');
+    setJobControlError('');
+    try {
+      await adminJson(adminFetch, '/library/beat-grids/backfill', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused }),
+      });
+      await grids.refetch();
+    } catch (reason) {
+      setJobControlError(reason instanceof Error ? reason.message : 'The job could not be updated.');
+    } finally {
+      setJobControlBusy(false);
+      setJobControlAction(null);
+    }
+  };
+  const startBulkRescan = async () => {
+    setBulkRescanBusy(true);
+    setJobControlError('');
+    try {
+      await adminJson(adminFetch, '/library/beat-grids/backfill', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 0, refresh: true }),
+      });
+      setBulkRescanOpen(false);
+      await refreshAfterSelection();
+    } catch (reason) {
+      setJobControlError(reason instanceof Error ? reason.message : 'The bulk rescan could not be started.');
+    } finally {
+      setBulkRescanBusy(false);
     }
   };
 
@@ -154,11 +193,17 @@ export default function StemsPage() {
           {grids.isError && <p role="alert" className="text-sm text-destructive">Beat Grid job status is unavailable.</p>}
           {grids.data && !grids.data.enabled && <p className="text-sm text-muted">Enable whole-track Beat This grids in Library Tagging before preparing Stem Beats cues.</p>}
           {grids.data?.prepareCues && <p className="text-xs text-muted">Library Tagging’s Beat Grid run also fills missing Stem Beats cues for eligible tracks.</p>}
+          {grids.data?.enabled && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-ink/20 pt-3">
+            <p className="max-w-2xl text-xs text-muted">Changed tracks refresh their grid and eligible cues when they reach pick time. Use a bulk rescan to refresh all saved transition grids now.</p>
+            <Button variant="outline" size="sm" disabled={jobRunning || bulkRescanBusy} onClick={() => setBulkRescanOpen(true)}>
+              <RefreshCw size={14} /> Rescan saved tracks
+            </Button>
+          </div>}
           {!candidates.isError && !candidates.isPending && <p className="text-xs text-muted" aria-live="polite">
             {scannedRows.length.toLocaleString()} of {candidateRows.length.toLocaleString()} eligible tracks scanned · {incomingRows.toLocaleString()} incoming · {outgoingRows.toLocaleString()} outgoing · {bothRows.toLocaleString()} with both · {noCueRows.toLocaleString()} with no cues
           </p>}
           {activeJob && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border border-ink/25 px-3 py-2 text-xs text-muted" role="status">
-            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'stem-beats' ? 'Preparing Stem Beats cues' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep complete' : 'Last grid job complete') : activeJob.status === 'cancelled' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep cancelled' : 'Last grid job cancelled') : (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep failed' : 'Last grid job failed')}</span>
+            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.paused ? 'Paused after current track' : activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'stem-beats' ? 'Preparing Stem Beats cues' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep complete' : 'Last grid job complete') : activeJob.status === 'cancelled' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep cancelled' : 'Last grid job cancelled') : (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep failed' : 'Last grid job failed')}</span>
             {activeJob.kind === 'stem-beats'
               ? <span>{activeJob.cuesPrepared + activeJob.noCues + activeJob.cueSkipped + activeJob.cueFailed} / {activeJob.total} · {activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} skipped · {activeJob.cueFailed} failed</span>
               : <span>{activeJob.ready + activeJob.sparse + activeJob.skipped + activeJob.failed} / {activeJob.total} · {activeJob.ready} ready · {activeJob.sparse} sparse · {activeJob.skipped} skipped · {activeJob.failed} failed</span>}
@@ -168,11 +213,14 @@ export default function StemsPage() {
             {activeJob.device && <span>Last grid on {activeJob.device === 'gpu' ? 'CUDA' : 'CPU'}</span>}
             {activeJob.cueError && <span>Stem Beats cue preparation paused: {activeJob.cueError}</span>}
             {activeJob.error && <span>{activeJob.error}</span>}
-            {jobRunning && <Button variant="outline" size="sm" disabled={cancelBusy || activeJob.status === 'cancelling'} onClick={() => void cancelJob()}>
-              {cancelBusy ? 'Cancelling…' : 'Cancel job'}
+            {activeJob.status === 'running' && <Button variant="outline" size="sm" disabled={jobControlBusy} onClick={() => void setJobPaused(!activeJob.paused)}>
+              {activeJob.paused ? <Play size={14} /> : <Pause size={14} />}{jobControlAction === 'pause' ? 'Pausing…' : jobControlAction === 'resume' ? 'Resuming…' : activeJob.paused ? 'Resume' : 'Pause'}
+            </Button>}
+            {jobRunning && <Button variant="outline" size="sm" disabled={jobControlBusy || activeJob.status === 'cancelling'} onClick={() => void cancelJob()}>
+              {jobControlAction === 'cancel' || activeJob.status === 'cancelling' ? 'Cancelling…' : 'Cancel job'}
             </Button>}
           </div>}
-          {cancelError && <p role="alert" className="text-sm text-destructive">{cancelError}</p>}
+          {jobControlError && <p role="alert" className="text-sm text-destructive">{jobControlError}</p>}
           <StemBeatsCueReadyList tracks={candidateRows} loading={candidates.isPending} error={candidates.isError}
             scanDisabled={!grids.data?.enabled || jobRunning} saveDisabled={jobRunning}
             adminFetch={adminFetch} onScanned={refreshAfterSelection} />
@@ -180,6 +228,15 @@ export default function StemsPage() {
         {settings.isError && <p role="alert" className="text-sm text-destructive">Stem settings are unavailable.</p>}
       </section>
     </div>}
+    <V3AlertDialog
+      open={bulkRescanOpen}
+      onOpenChange={setBulkRescanOpen}
+      title="Rescan saved transition data?"
+      description="This refreshes every saved whole-track Beat This grid, then prepares Stem Beats cues for tracks that still meet the current BPM and genre rules. The scan runs in the background and may take a while. You can pause, resume or cancel it from the Stems page."
+      details={<p className="mt-3 text-xs text-muted">Tracks that no longer qualify after genre corrections will keep their grid but won’t receive Stem Beats cues.</p>}
+      confirmLabel={bulkRescanBusy ? 'starting…' : 'rescan saved tracks'}
+      onConfirm={() => void startBulkRescan()}
+    />
   </div>;
 }
 
