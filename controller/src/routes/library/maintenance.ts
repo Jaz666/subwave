@@ -35,6 +35,7 @@ import { requestStemBeatsAudition } from '../../music/analyzer.js';
 import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
 import { listStemBeatsCandidates, prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
 import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
+import { transitionRefreshDueIds } from '../../music/library-db/tracks.js';
 
 type ManualTagBody = z.output<ReturnType<typeof manualTagSchema>>;
 type OriginalYearBody = z.output<ReturnType<typeof originalYearSchema>>;
@@ -91,21 +92,23 @@ router.patch('/library/beat-grids', requireAdmin, async (req, res) => {
 });
 
 router.post('/library/beat-grids/backfill', requireAdmin, (req, res) => {
-  const { limit = 100, refresh = false, trackIds, refreshCues = false, cuesOnly = false } = req.body ?? {};
+  const { limit = 100, refresh = false, trackIds, refreshCues = false, cuesOnly = false, retaggedOnly = false } = req.body ?? {};
   if (!Number.isInteger(limit) || limit < 0 || typeof refresh !== 'boolean'
-    || typeof refreshCues !== 'boolean' || typeof cuesOnly !== 'boolean'
+    || typeof refreshCues !== 'boolean' || typeof cuesOnly !== 'boolean' || typeof retaggedOnly !== 'boolean'
     || (trackIds !== undefined && (!Array.isArray(trackIds) || trackIds.length < 1
       || trackIds.length > 5000 || trackIds.some((id: unknown) => typeof id !== 'string' || !id)))) {
     return res.status(400).json({ error: 'Invalid beat grid backfill limit or mode.' });
   }
   if (!wholeBeatGridEnabled()) return res.status(409).json({ error: 'Beat This is off.' });
-  if ((trackIds || cuesOnly) && (settings.get().transitions.stemsEnabled === false
+  if (((trackIds || cuesOnly) && !retaggedOnly) && (settings.get().transitions.stemsEnabled === false
     || settings.get().transitions.stemsStyle !== 'new-style'
     || settings.get().transitions.newStyleStemBeats !== true)) {
     return res.status(409).json({ error: 'Enable New Style Stem Beats to prepare its cues.' });
   }
-  if (!startBeatGridBackfill(limit, refresh, () => tagger.running, trackIds, refreshCues,
-    (kind, message) => queue.log(kind, message), cuesOnly)) {
+  const refreshIds = retaggedOnly ? transitionRefreshDueIds(0) : trackIds;
+  if (retaggedOnly && !refreshIds.length) return res.status(409).json({ error: 'No retagged tracks are waiting for transition refresh.' });
+  if (!startBeatGridBackfill(limit, refresh, () => tagger.running, refreshIds, retaggedOnly || refreshCues,
+    (kind, message) => queue.log(kind, message), cuesOnly, retaggedOnly)) {
     return res.status(409).json({ error: 'Library maintenance is already running or the library is unavailable.' });
   }
   return res.status(202).json(beatGridStatus());

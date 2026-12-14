@@ -216,6 +216,18 @@ Failed or deferred state migration keeps automatic recovery retryable.
 
 ## Whole-track beat-grid playback
 
+When Reconcile accepts a same-audio tag/container rewrite, `tracks.transition_refresh_due`
+marks that row for transition-data refresh without discarding reusable acoustic
+analysis. A saved whole-track grid whose `source_bytes` no longer matches the
+library's accepted `file_size` also seeds this marker on open; a missing grid
+alone is not evidence of a retag. Pick-time preparation prioritizes marked
+queued tracks, forces a grid refresh, refreshes Stem Beats cues when enabled
+and eligible, and clears the marker only after that work succeeds (or cues do
+not apply). Admin → Stems and Start Tagging → Re-scan can run the same targeted
+batch with pause, resume and cancel. Failed, held or cancelled work remains
+marked. See the New Style Stems implementation plan for the station's current
+retag-recovery state.
+
 Grid-based transition timing is currently attached to Navidrome stream requests and verified against the bytes the mixer downloads. When a track is played directly from `MUSIC_LIBRARY_PATH`, the mixer skips that grid timing and keeps the existing transition behavior. The Beat Grids controls in Admin → Library show this limitation too.
 
 ## Adding an LLM provider

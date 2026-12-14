@@ -5,6 +5,7 @@ import * as settings from '../settings.js';
 import { quietAfterMinutes, quietGateDecision, quietOnlyEnabled, type QuietState } from './analyze-quiet-pure.js';
 import { isHeld, servedFilter } from './held-rows.js';
 import { getDb, getDbNonce, getTrackLite } from './library-db.js';
+import { clearTransitionRefreshDue, transitionRefreshDueCount } from './library-db/tracks.js';
 import { prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from './whole-beat-grid.js';
 import { stemBeatsDanceGenres } from './stem-beats-eligibility.js';
 
@@ -27,7 +28,7 @@ const currentGrid = CURRENT_GRID_SQL;
 const libraryRows = GRID_LIBRARY_ROWS_SQL;
 
 type Backfill = {
-  kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats';
+  kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats' | 'retagged-refresh';
   status: 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
   total: number;
   ready: number;
@@ -58,6 +59,7 @@ export function beatGridStatus() {
   const newStyle = transitions.stemsEnabled !== false && transitions.stemsStyle === 'new-style';
   return {
     enabled: wholeBeatGridEnabled(), paused: settings.get().audio.beatGridBackgroundPaused,
+    retaggedCount: transitionRefreshDueCount(),
     pickTimeDevice: settings.get().audio.beatGridPickTimeDevice,
     prepareCues: newStyle && transitions.newStyleStemBeats === true,
     prepareBlend: newStyle && transitions.newStyleStemBlends === true,
@@ -85,6 +87,7 @@ export function startBeatGridBackfill(
   refreshCues = false,
   log?: (kind: 'analyze' | 'warn', message: string) => void,
   cuesOnly = false,
+  retaggedOnly = false,
 ) {
   if (job?.status === 'running' || job?.status === 'cancelling' || maintenanceRunning()) return false;
   const db = getDb();
@@ -98,7 +101,7 @@ export function startBeatGridBackfill(
   const prepareBlend = settings.get().transitions.stemsEnabled !== false
     && settings.get().transitions.stemsStyle === 'new-style'
     && settings.get().transitions.newStyleStemBlends === true;
-  if ((selectedScan || cuesOnly) && !prepareCues) return false;
+  if (((selectedScan && !retaggedOnly) || cuesOnly) && !prepareCues) return false;
   const cueMissing = `(${currentGrid}) AND g.status = 'ready'
     AND NOT EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision)`;
   const gridEligible = cuesOnly ? '0' : refresh ? 'g.track_id IS NOT NULL' :
@@ -108,7 +111,7 @@ export function startBeatGridBackfill(
     : cueMissing) : '0';
   const eligible = `(${gridEligible}) OR (${cueEligible})`;
   const run: Backfill = {
-    kind: cuesOnly ? 'stem-beats' : selectedScan ? 'stem-beats-selection' : 'beat-grid',
+    kind: retaggedOnly ? 'retagged-refresh' : cuesOnly ? 'stem-beats' : selectedScan ? 'stem-beats-selection' : 'beat-grid',
     status: 'running', total: 0, ready: 0, sparse: 0, skipped: 0, failed: 0,
     prepareCues, prepareBlend, cuesPrepared: 0, noCues: 0, cueSkipped: 0, cueFailed: 0, cueError: null, lastGridMs: null, lastCueMs: null,
     waiting: false, paused: false, device: null, fallbackReason: null, error: null,
@@ -229,7 +232,7 @@ export function startBeatGridBackfill(
             break;
           }
           log?.('analyze', `Whole-track beat grid: preparing ${label}`);
-          const result = await prepareWholeBeatGrid(id, 'gpu', selectedScan ? false : refresh).catch(() => ({ outcome: 'failed' as const, reason: 'Analysis request failed.' }));
+          const result = await prepareWholeBeatGrid(id, 'gpu', retaggedOnly || (!selectedScan && refresh)).catch(() => ({ outcome: 'failed' as const, reason: 'Analysis request failed.' }));
           const gridElapsedMs = Math.round(performance.now() - started);
           if (result.outcome === 'conflict' && (result.code === 'grid-busy' || result.code === 'stems-busy')) {
             run.waiting = true;
@@ -252,6 +255,7 @@ export function startBeatGridBackfill(
             else run.skipped++;
           } else if (result.outcome === 'missing') run.skipped++;
           else run.failed++;
+          let cuesRefreshed = false;
           if ((result.outcome === 'measured' || result.outcome === 'reused') && result.grid.status === 'ready' && prepareCues) {
             const info = getTrackLite(id);
             if (info?.bpm == null || info.bpm < 90 || info.bpm > 180 || !stemBeatsDanceGenres(info.genres)) {
@@ -268,7 +272,7 @@ export function startBeatGridBackfill(
               let cues: Awaited<ReturnType<typeof prepareStemBeatsCues>>;
               do {
                 const attemptStarted = performance.now();
-                cues = await prepareStemBeatsCues(id, selectedScan && refreshCues)
+                cues = await prepareStemBeatsCues(id, retaggedOnly || (selectedScan && refreshCues))
                   .catch(() => ({ outcome: 'failed' as const, reason: 'Cue analysis request failed.' }));
                 if (cues.outcome === 'measured') run.lastCueMs = Math.round(performance.now() - attemptStarted);
                 if (cues.outcome !== 'conflict' || (cues.code !== 'grid-busy' && cues.code !== 'stems-busy')) break;
@@ -280,6 +284,7 @@ export function startBeatGridBackfill(
                 // The user stopped the job while it waited for the analyzer;
                 // this is unfinished cue work, not a failed cue measurement.
               } else if (cues.outcome === 'measured' || cues.outcome === 'reused') {
+                cuesRefreshed = true;
                 if (cues.cues.incoming.length || cues.cues.outgoing.length) run.cuesPrepared++;
                 else run.noCues++;
               } else if (cues.outcome === 'unavailable') {
@@ -306,6 +311,15 @@ export function startBeatGridBackfill(
                 reason: 'reason' in cues ? cues.reason : null,
               });
             }
+          }
+          if (retaggedOnly && (result.outcome === 'measured' || result.outcome === 'reused')) {
+            let complete = true;
+            if (prepareCues && result.grid.status === 'ready') {
+              const info = getTrackLite(id);
+              const eligibleForCues = info?.bpm != null && info.bpm >= 90 && info.bpm <= 180 && stemBeatsDanceGenres(info.genres);
+              if (eligibleForCues) complete = cuesRefreshed;
+            }
+            if (complete) clearTransitionRefreshDue(id);
           }
           logEvent('beatGrid.backfillTrack', {
             trackId: id, elapsedMs: gridElapsedMs, outcome: result.outcome,

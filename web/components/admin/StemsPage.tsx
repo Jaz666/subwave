@@ -11,6 +11,7 @@ import { settingsHref } from './settings/settings-link';
 import { settingsKeys } from './settings/queries';
 import StemBeatsCueReadyList, { type StemBeatsCandidate } from './StemBeatsCueReadyList';
 import { MixingDeskStatusIcon } from './stems/MixingDeskStatusIcon';
+import { BeatGridAdvanced } from './library/BeatGridControls';
 
 type SettingsResponse = {
   values?: {
@@ -25,7 +26,7 @@ type SettingsResponse = {
 };
 
 type Job = {
-  kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats';
+  kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats' | 'retagged-refresh';
   status: 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
   total: number;
   ready: number;
@@ -49,6 +50,7 @@ type Job = {
 
 type BeatGridStatus = {
   enabled: boolean;
+  retaggedCount: number;
   prepareCues: boolean;
   job: Job | null;
   latestStemPreparation?: { kind?: 'stem-blend' | 'stem-beats'; sourceMs: number | null; extractionMs: number | null; renderMs: number } | null;
@@ -155,6 +157,13 @@ export default function StemsPage() {
       <p className="mt-2 text-sm leading-relaxed text-muted">Blend instruments between compatible songs or bring suitable songs together on the beat. If a pairing doesn’t suit stems, the usual transition plays.</p>
     </header>
 
+    <section className="grid gap-2 border border-ink p-4" aria-labelledby="retagged-refresh-title">
+      <h2 id="retagged-refresh-title" className="font-display text-lg font-bold">Retagged-track refresh</h2>
+      <p className="text-sm text-muted">Refresh transition data for tracks marked during library reconciliation. Eligible Stem Beats cues refresh with their grids.</p>
+      <BeatGridAdvanced adminFetch={adminFetch} ready={ready} analysisOff={false} busy={jobRunning}
+        fixedRetagged showProgress={false} />
+    </section>
+
     {!stemsOn ? <section className="grid gap-4 border border-ink p-4 sm:grid-cols-[1fr_auto] sm:items-center" aria-labelledby="stems-off-title">
       <div>
         <h2 id="stems-off-title" className="font-display text-xl font-bold">Stems are off</h2>
@@ -203,7 +212,7 @@ export default function StemsPage() {
             {scannedRows.length.toLocaleString()} of {candidateRows.length.toLocaleString()} eligible tracks scanned · {incomingRows.toLocaleString()} incoming · {outgoingRows.toLocaleString()} outgoing · {bothRows.toLocaleString()} with both · {noCueRows.toLocaleString()} with no cues
           </p>}
           {activeJob && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border border-ink/25 px-3 py-2 text-xs text-muted" role="status">
-            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.paused ? 'Paused after current track' : activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'stem-beats' ? 'Preparing Stem Beats cues' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep complete' : 'Last grid job complete') : activeJob.status === 'cancelled' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep cancelled' : 'Last grid job cancelled') : (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep failed' : 'Last grid job failed')}</span>
+            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.paused ? 'Paused after current track' : activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'retagged-refresh' ? 'Refreshing retagged tracks' : activeJob.kind === 'stem-beats' ? 'Preparing Stem Beats cues' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep complete' : activeJob.kind === 'retagged-refresh' ? 'Retagged-track refresh complete' : 'Last grid job complete') : activeJob.status === 'cancelled' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep cancelled' : activeJob.kind === 'retagged-refresh' ? 'Retagged-track refresh cancelled' : 'Last grid job cancelled') : (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep failed' : activeJob.kind === 'retagged-refresh' ? 'Retagged-track refresh failed' : 'Last grid job failed')}</span>
             {activeJob.kind === 'stem-beats'
               ? <span>{activeJob.cuesPrepared + activeJob.noCues + activeJob.cueSkipped + activeJob.cueFailed} / {activeJob.total} · {activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} skipped · {activeJob.cueFailed} failed</span>
               : <span>{activeJob.ready + activeJob.sparse + activeJob.skipped + activeJob.failed} / {activeJob.total} · {activeJob.ready} ready · {activeJob.sparse} sparse · {activeJob.skipped} skipped · {activeJob.failed} failed</span>}

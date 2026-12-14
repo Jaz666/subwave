@@ -16,12 +16,13 @@ const number = new Intl.NumberFormat();
 type Status = {
   enabled: boolean;
   paused: boolean;
+  retaggedCount: number;
   prepareCues: boolean;
   prepareBlend: boolean;
   pickTimeDevice: 'cpu' | 'gpu';
   counts: { total: number; whole: number; legacy: number; blendOutgoing?: number } | null;
   job: {
-    kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats';
+    kind: 'beat-grid' | 'stem-beats-selection' | 'stem-beats' | 'retagged-refresh';
     status: 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
     total: number;
     ready: number;
@@ -137,7 +138,9 @@ function BeatGridProgress({ job, onPause, onCancel, pending }: {
   const running = job.status === 'running' || job.status === 'cancelling';
   const finished = job.ready + job.sparse + job.skipped + job.failed;
   const transitionJob = job.prepareBlend || job.prepareCues;
-  const jobLabel = job.kind === 'stem-beats'
+  const jobLabel = job.kind === 'retagged-refresh'
+    ? 'Retagged-track refresh'
+    : job.kind === 'stem-beats'
     ? 'Stem Beats cue prep'
     : transitionJob ? 'New Style transition prep' : 'Beat grid run';
   const statusLabel = (() => {
@@ -145,6 +148,7 @@ function BeatGridProgress({ job, onPause, onCancel, pending }: {
       if (job.paused) return job.waiting ? 'Paused before the next track' : 'Pausing after this track';
       if (job.waiting) return 'Waiting for quiet time or library maintenance';
       if (!job.total) return 'Finding eligible tracks';
+      if (job.kind === 'retagged-refresh') return 'Refreshing retagged tracks';
       if (job.kind === 'stem-beats') return 'Preparing Stem Beats cues';
       if (job.kind === 'stem-beats-selection') return 'Preparing selected transition data';
       return transitionJob ? 'Preparing New Style transition data' : 'Preparing beat grids';
@@ -182,7 +186,7 @@ function BeatGridProgress({ job, onPause, onCancel, pending }: {
   );
 }
 
-export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy, chooseMode = false, fixedRefresh }: {
+export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy, chooseMode = false, fixedRefresh, fixedRetagged, showProgress = true }: {
   adminFetch: AdminFetch;
   ready?: boolean;
   onDone?: () => void;
@@ -190,15 +194,18 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
   busy: boolean;
   chooseMode?: boolean;
   fixedRefresh?: boolean;
+  fixedRetagged?: boolean;
+  showProgress?: boolean;
 }) {
   const { data, error, action, running } = useBeatGrids(adminFetch, ready);
   const [selectedRefresh, setRefresh] = useState(false);
   const refresh = fixedRefresh ?? selectedRefresh;
   const [limit, setLimit] = useState(100);
   const transitionPrep = !!(data?.prepareCues || data?.prepareBlend);
+  const retaggedRefresh = fixedRetagged === true;
   return (
     <div className={`flex flex-col gap-3 text-[12px] text-ink${onDone ? ' p-3 sm:p-5' : ''}`}>
-      {fixedRefresh === undefined && <p className="text-muted">{help}</p>}
+      {fixedRefresh === undefined && !retaggedRefresh && <p className="text-muted">{help}</p>}
       {chooseMode && data && !data.enabled && (
         <div className="lib-batch self-start">
           <label htmlFor="beat-grid-style">Grid style</label>
@@ -210,7 +217,7 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
         </div>
       )}
       {chooseMode && data?.enabled && <p role="status">Whole-track Beat This grids are active. This opt-in cannot be reversed.</p>}
-      {data && !data.enabled && <p>
+      {!retaggedRefresh && data && !data.enabled && <p>
         Legacy grids are active. Choosing Whole-track is permanent; this station cannot switch back afterward.
         {!chooseMode && <> <a className="font-bold text-vermilion underline" href={settingsHref('library', 'beat-grids')}>Open Advanced settings</a>.</>}
       </p>}
@@ -218,7 +225,7 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
         Start or connect the analyzer, then reopen Library Tagger.{' '}
         <a className="font-bold text-vermilion underline" href="/manual/analysis">Analyzer setup help</a>
       </p>}
-      {fixedRefresh === undefined && <fieldset className="grid gap-2">
+      {fixedRefresh === undefined && !retaggedRefresh && <fieldset className="grid gap-2">
         <legend className="mb-2 font-semibold">Preparation job</legend>
         <label className="flex items-start gap-2">
           <input className="accent-[var(--accent)]" type="radio" name="beat-grid-job" checked={!refresh} onChange={() => setRefresh(false)} />
@@ -229,15 +236,15 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
           <span><b>{transitionPrep ? 'Re-scan New Style transition data' : 'Re-measure beat grids'}</b><br /><span className="text-muted">Refresh existing whole-track results{data?.prepareCues ? ' and re-fit eligible Stem Beats cues' : ''}{data?.prepareBlend ? '; Stem Blend uses these grids with its existing Acoustic Analysis outro cue' : ''}.</span></span>
         </label>
       </fieldset>}
-      {fixedRefresh !== undefined && <p className="text-muted">
+      {!retaggedRefresh && fixedRefresh !== undefined && <p className="text-muted">
         {transitionPrep
           ? `${fixedRefresh ? 'Refresh' : 'Prepare'} New Style transition data: whole-track Beat This grids${fixedRefresh ? ' are re-measured' : ' are filled when missing'}${data?.prepareCues ? ', eligible Stem Beats cues are fitted' : ''}${data?.prepareBlend ? ', and Stem Blend uses these grids with its existing Acoustic Analysis outro cue' : ''}. Pair checks and stem extraction happen at pick time.`
           : `${fixedRefresh ? 'Refresh' : 'Prepare'} whole-track Beat This grids.`}
       </p>}
-      {data?.prepareBlend && data.counts && <p className="text-muted">
+      {!retaggedRefresh && data?.prepareBlend && data.counts && <p className="text-muted">
         Stem Blend outgoing evidence: {number.format(data.counts.blendOutgoing ?? 0)} tracks have both a current grid and a saved Acoustic Analysis outro cue. Pair tempo fit is checked at pick time.
       </p>}
-      <div className="flex flex-wrap gap-x-4 gap-y-2">
+      {!retaggedRefresh && <div className="flex flex-wrap gap-x-4 gap-y-2">
         <div className="lib-batch">
           <label htmlFor="beat-grid-limit">Tracks to process</label>
           <select id="beat-grid-limit" value={limit} onChange={e => setLimit(Number(e.target.value))}>
@@ -248,7 +255,7 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
             <option value={0}>All eligible tracks</option>
           </select>
         </div>
-      </div>
+      </div>}
       <p className="text-muted">Library jobs use CUDA when available and fall back to CPU.</p>
       {chooseMode && data?.enabled && (
         <div>
@@ -263,18 +270,23 @@ export function BeatGridAdvanced({ adminFetch, ready, onDone, analysisOff, busy,
           <p className="mt-1 text-muted">Used for automatic grid preparation on queued or airing tracks.</p>
         </div>
       )}
+      {retaggedRefresh && data && <p className="text-muted">
+        {number.format(data.retaggedCount)} retagged {data.retaggedCount === 1 ? 'track is' : 'tracks are'} waiting. This refreshes their Beat This grids and eligible Stem Beats cues.
+      </p>}
       {(error || action.error) && <p role="alert" className="text-vermilion">{errorMessage(action.error ?? error)}</p>}
-      {!onDone && <BeatGridProgress job={data?.job} onPause={paused => action.mutate({ suffix: '/backfill', method: 'PATCH', body: { paused } })}
-      onCancel={() => action.mutate({ suffix: '/cancel' })} pending={action.isPending} />}
+      {showProgress && <BeatGridProgress job={data?.job} onPause={paused => action.mutate({ suffix: '/backfill', method: 'PATCH', body: { paused } })}
+        onCancel={() => action.mutate({ suffix: '/cancel' })} pending={action.isPending} />}
       <div className="flex justify-end gap-2 border-t border-dashed border-separator-strong pt-3">
         {onDone && <Btn onClick={onDone}>Close</Btn>}
-        <Btn tone="accent" disabled={!data?.enabled || analysisOff || busy || running || action.isPending}
+        <Btn tone="accent" disabled={!data?.enabled || (retaggedRefresh && !data.retaggedCount) || analysisOff || busy || running || action.isPending}
           onClick={() => action.mutate({ suffix: '/backfill', body: {
-            limit, refresh,
+            limit: retaggedRefresh ? 0 : limit,
+            refresh: retaggedRefresh ? true : refresh,
+            ...(retaggedRefresh ? { retaggedOnly: true, refreshCues: true } : {}),
           } }, { onSuccess: onDone })}>
           <Play size={12} /> {transitionPrep
-            ? refresh ? 'Re-scan transition data' : 'Prepare transition data'
-            : refresh ? 'Re-measure beat grids' : 'Prepare beat grids'}
+            ? retaggedRefresh ? 'Refresh retagged tracks' : refresh ? 'Re-scan transition data' : 'Prepare transition data'
+            : retaggedRefresh ? 'Refresh retagged tracks' : refresh ? 'Re-measure beat grids' : 'Prepare beat grids'}
         </Btn>
       </div>
     </div>

@@ -55,12 +55,12 @@ const TABS: { key: Tab; label: string }[] = [
   { key: 'rescan', label: 'Re-scan' },
 ];
 
-function BeatGridDialogControls({ onDone, analysisOff, busy, fixedRefresh }: {
-  onDone: () => void; analysisOff: boolean; busy: boolean; fixedRefresh?: boolean;
+function BeatGridDialogControls({ onDone, analysisOff, busy, fixedRefresh, fixedRetagged }: {
+  onDone?: () => void; analysisOff: boolean; busy: boolean; fixedRefresh?: boolean; fixedRetagged?: boolean;
 }) {
   const { adminFetch, ready } = useLibrary();
   return <BeatGridAdvanced adminFetch={adminFetch} ready={ready} onDone={onDone} analysisOff={analysisOff} busy={busy}
-    fixedRefresh={fixedRefresh} />;
+    fixedRefresh={fixedRefresh} fixedRetagged={fixedRetagged} />;
 }
 
 export default function LibraryTaggingModal(p: Props) {
@@ -325,6 +325,15 @@ export default function LibraryTaggingModal(p: Props) {
 
         {p.intent !== 'maintenance' && tab === 'rescan' && (
           <>
+            <details className="border-y border-dashed border-separator-strong py-3">
+              <summary className="cursor-pointer text-[12px] font-bold text-ink">Refresh transition data for retagged tracks</summary>
+              <p className="mt-2 text-[11px] leading-relaxed text-muted">
+                Re-measure the marked tracks’ Beat This grids and refresh eligible Stem Beats cues. Tracks are marked when a replaced file is accepted during library reconciliation. This job can be paused or cancelled, and unfinished tracks remain queued for a later refresh.
+              </p>
+              <div className="mt-2">
+                <BeatGridDialogControls analysisOff={p.analysisOff} busy={p.busy} fixedRetagged />
+              </div>
+            </details>
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5">
               <span className="max-w-[52ch] text-[12px] leading-[1.55] text-muted">
                 Redo existing analysis or tags. Use Re-scan when you’ve changed your analysis settings or switched models.

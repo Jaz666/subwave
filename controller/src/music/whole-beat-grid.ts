@@ -21,6 +21,7 @@ import {
 } from './analyzer-job-slot.js';
 import { stemBeatsDanceGenres } from './stem-beats-eligibility.js';
 import { getDb, getDbNonce, getTrackLite, markTextVectorDirtyIfSoundChanged, requireDb, planGridTempo, storeTempoPlan, tempoRows } from './library-db.js';
+import { clearTransitionRefreshDue } from './library-db/tracks.js';
 import { gridTempoCorrection } from './grid-tempo.js';
 import { savedGridFor, savedTempoGrid, type SavedTempoRow } from './saved-beat-grid.js';
 import { requestBeatGridCoverageRefresh } from './beat-grid-coverage.js';
@@ -51,6 +52,7 @@ interface TrackSnapshot {
   sourceBytes: number | null;
   hasCues: number;
   hasCurrentCues: number;
+  transitionRefreshDue: number;
 }
 
 function snapshot(trackId: string): TrackSnapshot | undefined {
@@ -60,7 +62,8 @@ function snapshot(trackId: string): TrackSnapshot | undefined {
            g.encoding_version AS encodingVersion, g.source_bytes AS sourceBytes,
            EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision) AS hasCues,
            EXISTS(SELECT 1 FROM stem_beats_cues c WHERE c.track_id = t.id AND c.grid_revision = g.revision
-             AND CASE WHEN json_valid(c.cues_json) THEN json_extract(c.cues_json, '$.cuePolicy') = 3 ELSE 0 END) AS hasCurrentCues
+             AND CASE WHEN json_valid(c.cues_json) THEN json_extract(c.cues_json, '$.cuePolicy') = 3 ELSE 0 END) AS hasCurrentCues,
+           t.transition_refresh_due AS transitionRefreshDue
     FROM tracks t LEFT JOIN whole_track_beat_grids g ON g.track_id = t.id WHERE t.id = ?
   `).get(trackId) as TrackSnapshot | undefined;
 }
@@ -210,11 +213,8 @@ function firstQueuedGridUpgrade(
   return tracks.find(track => {
     if (!track?.id || !track.duration || track.duration < 0 || track.duration > MAX_BACKGROUND_TRACK_SEC) return false;
     const row = snapshot(track.id);
-    // Reconcile accepts tag-edited replacements without discarding measurements.
-    // A changed file size makes savedGridFor return null, so the queued track
-    // naturally enters this pick-time upgrade path; cue fitting follows the
-    // refreshed grid below when the corrected BPM and genres still qualify.
-    if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES || savedGridFor(row)) return false;
+    if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES
+      || (row.transitionRefreshDue !== 1 && savedGridFor(row))) return false;
     const retry = backgroundRetries.get(track.id);
     return !(retry && retry.dbNonce === dbNonce && sameSnapshot(retry.row, row) && Date.now() < retry.after);
   });
@@ -256,7 +256,8 @@ export async function prepareQueuedWholeBeatGrid(
     const row = snapshot(track.id);
     if (!row || (row.bytes ?? 0) > MAX_BACKGROUND_TRACK_BYTES) continue;
     const trackId = track.id;
-    const grid = savedGridFor(row);
+    const refreshDue = row.transitionRefreshDue === 1;
+    const grid = refreshDue ? null : savedGridFor(row);
     if (grid) {
       if (!prepareCues || row.hasCues
         || grid.beatsMs.length < 64 || grid.downbeatsMs.length < 8) continue;
@@ -276,7 +277,7 @@ export async function prepareQueuedWholeBeatGrid(
     try {
       result = grid
         ? await prepareStemBeatsCues(trackId)
-        : await prepareWholeBeatGrid(trackId, settings.get().audio.beatGridPickTimeDevice, false, 'pick-time-grid');
+        : await prepareWholeBeatGrid(trackId, settings.get().audio.beatGridPickTimeDevice, refreshDue, 'pick-time-grid');
     } catch {
       result = { outcome: 'failed', reason: 'Background analysis request failed.' };
     }
@@ -304,6 +305,7 @@ export async function prepareQueuedWholeBeatGrid(
     // Match the library batch sequence on the first pick-time encounter:
     // save the grid, then fit cues when enabled and eligible. Stem Blend has
     // no separate per-track analyzer pass; the grid is its prep.
+    let cuesRefreshed = false;
     if (!grid && prepareCues && 'grid' in result
       && (result.outcome === 'measured' || result.outcome === 'reused')
       && result.grid.status === 'ready') {
@@ -331,6 +333,7 @@ export async function prepareQueuedWholeBeatGrid(
         const cuesElapsedSec = (cuesElapsedMs / 1000).toFixed(1);
         const totalElapsedSec = (totalElapsedMs / 1000).toFixed(1);
         if ('cues' in cues) {
+          cuesRefreshed = true;
           const incoming = cues.cues.incoming.length;
           const outgoing = cues.cues.outgoing.length;
           log?.('mix', incoming || outgoing
@@ -349,6 +352,12 @@ export async function prepareQueuedWholeBeatGrid(
           }
         }
       }
+    }
+    if (refreshDue && 'grid' in result && (result.outcome === 'measured' || result.outcome === 'reused')) {
+      const info = getTrackLite(trackId);
+      const needsCues = prepareCues && result.grid.status === 'ready'
+        && info?.bpm != null && info.bpm >= 90 && info.bpm <= 180 && stemBeatsDanceGenres(info.genres);
+      if (!needsCues || cuesRefreshed) clearTransitionRefreshDue(trackId);
     }
     if (result.outcome !== 'measured' && result.outcome !== 'reused') {
       if (analyzerJobWaiting('pick-time-grid')) return;

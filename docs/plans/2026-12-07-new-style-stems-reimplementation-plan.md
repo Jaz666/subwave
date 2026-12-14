@@ -32,7 +32,7 @@ waveform ticks also have implementations. Jaz has confirmed the first cached
 window and heard good Legacy and New Style mixes. Retest the candidate after
 integration. Unchecked items below require **verification or a fix**.
 
-- [ ] **A. Compare the branches.** Run `git status -sb` in each checkout.
+- [x] **A. Compare the branches.** Run `git status -sb` in each checkout.
   In the PR checkout inspect `git log --oneline --left-right origin/develop...HEAD`
   and compare the relevant files against the target and station. Inspect
   unstaged changes separately. Compare file contents because upstream merged
@@ -50,6 +50,18 @@ integration. Unchecked items below require **verification or a fix**.
 | `7e7ed5333`, `3961c008e`, `5e2e83421`, `bf95351a5`, `901c04ee8`, `60f5aca0c` | Scan failures, closing cues before decay, opening fallback speed and nonnegative cue origins. Compare `stem_beats_cues.py`, `whole-beat-grid.ts`, cue policy version and stale-cue rejection. Some fixes are already in the PR checkout under other commits. |
 | `0e051c8e5` | Final-mix clock across track → clip → next track. Check Liquidsoap, queue stamps, output timeline, Desk route and browser together before deciding which changes are needed. |
 | Station working changes | Keep the optional eight-beat drum treatment, catalogue BPM writes, Suspect BPM and review log in section 2. Do not stage mixed-purpose files wholesale. |
+
+**Selective comparison update (14 December).** The combined Mixing Desk,
+two-row queue, four status glyphs, waveform trim handling and final-mix clock
+are already present on the PR branch. The station-only audio fixes were
+reviewed individually: accepted retag provenance, Liquidsoap seam gain/sample
+timing, cached-sample preservation, and targeted retag refresh were ported
+with the PR branch’s existing settings, Stems page bulk
+rescan, and Library Tagging Re-scan. The branch-wide difference includes many
+unrelated station commits, so those were excluded. The retag refresh still
+needs candidate verification below. The station’s single post-rebuild
+transition without a detected stutter is listening evidence only, not proof
+that the audio fixes resolve the symptom.
 
 ### Basic behaviour to demonstrate
 
@@ -258,15 +270,28 @@ that the current files differed from the library records by 36 and 4 bytes.
 Matching cue and grid revision strings alone do not prove the recording is
 current.
 
-After all retagging is complete, reconcile replaced files again if source
-mismatches remain, then refresh whole-track Beat Grids and Stem Beats cues for
-the replaced tracks. Verify the current file, library byte count, grid source
-and cue revision agree before treating a pair as Stem Beats-ready. Add this
-case to Phase 2/3 and Phase 4 acceptance: a retagged source with stale
-grid/cue evidence must safely use the normal transition until refreshed. The
-Mixing Desk status must report missing or stale source evidence distinctly
-from a current grid with no suitable window; do not render a missing/stale
-grid as “not suitable”.
+After retagging, reconcile replaced files and refresh whole-track Beat Grids
+and eligible Stem Beats cues for the replaced tracks. The first targeted
+refresh was interrupted by a controller rebuild; the remaining marked tracks
+were left for pick-time rather than restarting a broad scan. A targeted
+refresh is now implemented: reconciliation marks accepted replacements,
+startup also marks tracks whose saved whole-track grid has a known source-size
+mismatch, pick-time prioritizes marked tracks and clears the marker only after
+their grid and applicable cues refresh successfully. Admin → Stems and Start
+Tagging → Re-scan expose a bulk refresh with pause and cancel; unfinished work
+stays marked. Verify current file, library byte count, grid source and cue
+revision agree before treating a pair as Stem Beats-ready. Acceptance remains:
+a retagged source with stale grid/cue evidence safely uses the normal
+transition until refreshed. The Mixing Desk status must distinguish missing
+or stale source evidence from a current grid with no suitable window.
+
+**Targeted refresh implementation status (14 December).** Selective port to
+the PR checkout is in progress. The implementation includes a per-track
+refresh marker, conservative startup backfill for known grid/source-size
+mismatches, pick-time refresh, and operator bulk refresh controls on Stems and
+Start Tagging → Re-scan. Pause/cancel and refresh completion behavior still
+need verification on the candidate; do not treat the UI presence as proof the
+refresh completed correctly.
 
 **Retagging root cause and acceptance semantics (14 December).** Retagging
 can change genres and rewrite container bytes, so there are two independent
@@ -308,6 +333,14 @@ the refreshed source evidence and cue status as those tracks reach the queue.
 passed both synthetic single-clip cases on Liquidsoap 2.4.6. Worst beat
 error was 0.2 ms (limit 5 ms) and incoming placement passed the two-sample
 limit. Split lead → entry and the reported live dip remain unverified.
+
+**14 December live listening update.** After the station rebuild, one
+transition played without a stutter being detected. This is an encouraging
+observation, not a confirmed fix: the sample is one transition and not a Stem
+transition. No further Stem transitions are expected while the library refresh
+is running. Resume the bounded Stem playback check when the refresh completes;
+record the pair and revision, and keep the cause unresolved until the relevant
+joins are observed.
 
 - [ ] Run a bounded playback check of the original track → lead clip, lead →
   entry and entry → incoming track separately. Three prior outgoing joins
