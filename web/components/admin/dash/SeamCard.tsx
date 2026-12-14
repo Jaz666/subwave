@@ -55,6 +55,7 @@ const ROWS = 4;
 const MAX_QUEUE_ROWS = 8;
 const SIDE_WORD: Record<SeamAskSide, string> = { entry: 'In', exit: 'Out' };
 const ROW_ACTION = 'inline-flex size-6 items-center justify-center rounded-none border border-ink/25 text-muted hover:bg-[var(--overlay)] hover:text-ink disabled:opacity-0 focus-visible:opacity-100';
+const ROW_SIDE = 'w-[6.5rem] shrink-0';
 type QueueTrackStatus = {
   id: string;
   headGrid: MixingDeskStatus;
@@ -218,48 +219,57 @@ export function SeamCard({
       typeof track.duration === 'number' ? fmtTime(track.duration) : '',
     ].filter(Boolean).join(' · ');
     return (
-      <div className={cn('group flex min-w-0 items-center gap-2 py-1', compact ? 'text-[11px]' : 'text-[12px]')}>
-        <span aria-hidden="true" className={cn('size-2 shrink-0 border', track.requestedBy ? 'border-vermilion bg-vermilion' : 'border-ink/40')} />
-        <span className="mono-num shrink-0 text-[10px] text-muted">{String(index + 1).padStart(2, '0')}</span>
-        <span className="min-w-0 flex-1 truncate">
-          <span className="text-ink">{track.title || '—'}</span>
-          {track.artist ? <span className="text-muted"> — {track.artist}</span> : null}
+      <div className={cn('group grid min-w-0 grid-cols-[minmax(0,1fr)_6.5rem] items-center gap-x-2 gap-y-1 py-1', compact ? 'text-[11px]' : 'text-[12px]')}>
+        <div className="flex min-w-0 items-center gap-2">
+          <span aria-hidden="true" className={cn('size-2 shrink-0 border', track.requestedBy ? 'border-vermilion bg-vermilion' : 'border-ink/40')} />
+          <span className="mono-num shrink-0 text-[10px] text-muted">{String(index + 1).padStart(2, '0')}</span>
+          <span className="min-w-0 flex-1 truncate">
+            <span className="text-ink">{track.title || '—'}</span>
+            {track.artist ? <span className="text-muted"> — {track.artist}</span> : null}
+          </span>
+        </div>
+        <span className={cn(ROW_SIDE, 'flex items-center justify-end gap-0.5')}>
+          {track.subsonic_id && <>
+            {rowControls?.movable && <>
+              <button type="button" onClick={() => onMove(track, 'next')} disabled={!rowControls.next || queueBusy}
+                title="Play next" aria-label={`Play ${track.title || 'track'} next`} className={ROW_ACTION}><ChevronsUp size={13} /></button>
+              <button type="button" onClick={() => onMove(track, 'up')} disabled={!rowControls.up || queueBusy}
+                title="Move up" aria-label={`Move ${track.title || 'track'} up`} className={ROW_ACTION}><ChevronUp size={13} /></button>
+              <button type="button" onClick={() => onMove(track, 'down')} disabled={!rowControls.down || queueBusy}
+                title="Move down" aria-label={`Move ${track.title || 'track'} down`} className={ROW_ACTION}><ChevronDown size={13} /></button>
+            </>}
+            <button type="button" onClick={() => onRemove(track)} disabled={queueBusy || !!track.locked}
+              title="Remove from queue" aria-label={`Remove ${track.title || 'track'} from queue`} className={ROW_ACTION}><X size={13} /></button>
+          </>}
         </span>
-        {track.subsonic_id && index < ROWS && <span className="flex shrink-0 items-center gap-0.5" role="group" aria-label={`Transition readiness for ${track.title || 'queued track'}`}>
-          <MixingDeskStatusIcon small grid={!useBeatsCues} cue={useBeatsCues} icon={ArrowLeftToLine}
+
+        <div className={cn('flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px]', compact && 'text-[8px]')}>
+          {queueTime && <span className="mono-num shrink-0 text-muted">{queueTime}</span>}
+          {track.stemSeam && <span className="shrink-0 font-bold text-muted uppercase" title="Rendered Stem Blend">Blend</span>}
+          {track.stemBeatsIn && <span className="shrink-0 font-bold text-muted uppercase" title="Rendered Stem Beats">Beats</span>}
+          {track.block && queueUpcoming.findIndex(item => item.block?.id === track.block?.id) === index && (
+            <button type="button" onClick={() => onCancelBlock({ id: track.block!.id, label: track.block!.label })}
+              disabled={busy === `block:${track.block.id}`} title="Cancel the rest of this block"
+              className="inline-flex shrink-0 items-center justify-center border border-ink/25 px-1 py-0.5 font-bold text-muted uppercase hover:text-vermilion disabled:opacity-50">
+              {track.block.label} · cancel rest
+            </button>
+          )}
+          {track.subsonic_id && steerQueued.has(track.subsonic_id) && <span className="shrink-0 font-bold text-muted uppercase" title="Opening track in the station steer">Steer</span>}
+          {!track.sent && <span className="shrink-0 border border-ink/25 px-1 font-bold text-muted uppercase" title="Not handed to the mixer yet">Held</span>}
+          {track.requestedBy && <span className="min-w-0 truncate text-vermilion" title={`Requested by ${track.requestedBy}`}>↳ {track.requestedBy}</span>}
+        </div>
+        <span className={cn(ROW_SIDE, 'flex items-center justify-end gap-1')}>
+          {track.subsonic_id && index < ROWS && !compact ? <span className="flex w-full items-center justify-end gap-0.5" role="group" aria-label={`Transition readiness for ${track.title || 'queued track'}`}>
+          <MixingDeskStatusIcon grid={!useBeatsCues} cue={useBeatsCues} icon={ArrowLeftToLine}
             state={useBeatsCues ? status?.cueIn ?? 'unknown' : status?.headGrid ?? 'unknown'}
             label={useBeatsCues ? cueStatusLabel('Incoming', status?.cueIn ?? 'unknown') : gridStatusLabel('Incoming head', status?.headGrid ?? 'unknown')} />
-          <MixingDeskStatusIcon small grid={!useBeatsCues} cue={useBeatsCues} icon={ArrowRightToLine}
+          <MixingDeskStatusIcon grid={!useBeatsCues} cue={useBeatsCues} icon={ArrowRightToLine}
             state={useBeatsCues ? status?.cueOut ?? 'unknown' : status?.tailGrid ?? 'unknown'}
             label={useBeatsCues ? cueStatusLabel('Outgoing', status?.cueOut ?? 'unknown') : gridStatusLabel('Outgoing tail', status?.tailGrid ?? 'unknown')} />
-          <MixingDeskStatusIcon small icon={AudioLines} state={status?.blend ?? 'unknown'} label={pairStatusLabel('Stem Blend', status?.blend ?? 'unknown')} />
-          <MixingDeskStatusIcon small icon={Disc3} state={status?.stemBeats ?? 'unknown'} label={pairStatusLabel('Stem Beats', status?.stemBeats ?? 'unknown')} />
-        </span>}
-        {track.stemSeam && <span className="shrink-0 text-[8px] font-bold text-muted uppercase" title="Rendered Stem Blend">Blend</span>}
-        {track.stemBeatsIn && <span className="shrink-0 text-[8px] font-bold text-muted uppercase" title="Rendered Stem Beats">Beats</span>}
-        {track.block && queueUpcoming.findIndex(item => item.block?.id === track.block?.id) === index && (
-          <button type="button" onClick={() => onCancelBlock({ id: track.block!.id, label: track.block!.label })}
-            disabled={busy === `block:${track.block.id}`} title="Cancel the rest of this block"
-            className="inline-flex shrink-0 items-center justify-center border border-ink/25 px-1 py-0.5 text-[8px] font-bold text-muted uppercase hover:text-vermilion disabled:opacity-50">
-            {track.block.label} · cancel rest
-          </button>
-        )}
-        {track.subsonic_id && steerQueued.has(track.subsonic_id) && <span className="shrink-0 text-[8px] font-bold text-muted uppercase" title="Opening track in the station steer">Steer</span>}
-        {!track.sent && <span className="shrink-0 border border-ink/25 px-1 text-[8px] font-bold text-muted uppercase" title="Not handed to the mixer yet">Held</span>}
-        {queueTime && <span className="mono-num shrink-0 text-[10px] text-muted">{queueTime}</span>}
-        {track.requestedBy && !compact && <span className="hidden text-[9px] text-vermilion @min-[520px]:inline">↳ {track.requestedBy}</span>}
-        {track.subsonic_id && <span className="flex shrink-0 items-center gap-0.5">
-          {rowControls?.movable && <>
-            <button type="button" onClick={() => onMove(track, 'next')} disabled={!rowControls.next || queueBusy}
-              title="Play next" aria-label={`Play ${track.title || 'track'} next`} className={ROW_ACTION}><ChevronsUp size={13} /></button>
-            <button type="button" onClick={() => onMove(track, 'up')} disabled={!rowControls.up || queueBusy}
-              title="Move up" aria-label={`Move ${track.title || 'track'} up`} className={ROW_ACTION}><ChevronUp size={13} /></button>
-            <button type="button" onClick={() => onMove(track, 'down')} disabled={!rowControls.down || queueBusy}
-              title="Move down" aria-label={`Move ${track.title || 'track'} down`} className={ROW_ACTION}><ChevronDown size={13} /></button>
-          </>}
-          <button type="button" onClick={() => onRemove(track)} disabled={queueBusy || !!track.locked}
-            title="Remove from queue" aria-label={`Remove ${track.title || 'track'} from queue`} className={ROW_ACTION}><X size={13} /></button>
-        </span>}
+          <MixingDeskStatusIcon icon={AudioLines} state={status?.blend ?? 'unknown'} label={pairStatusLabel('Stem Blend', status?.blend ?? 'unknown')} />
+          <MixingDeskStatusIcon icon={Disc3} state={status?.stemBeats ?? 'unknown'} label={pairStatusLabel('Stem Beats', status?.stemBeats ?? 'unknown')} />
+          </span> : null}
+        </span>
       </div>
     );
   };

@@ -214,9 +214,12 @@ composition; the real preview must keep its live moving playhead. Label the
 per-join control disclosure **Transition** instead of **Shape**, and rename
 the **DJ's** choice to **DJ Chooses**. The first names the controls; the second
 makes clear that choosing it returns that side of the transition to the DJ.
-Consider smaller Beat Grid, Stem Blend and Stem Beats status icons beside each
-of the four seam-tape joins, with each group describing that specific pair;
-tracks 5–8 remain plain text. The current status covers only the on-air to
+Consider Beat Grid, Stem Blend and Stem Beats status icons beside each of the
+four seam-tape joins, with each group describing that specific pair; tracks
+5–8 remain plain text. Keep their status glyphs in a fixed-width column and
+large enough to scan quickly. Lay queue rows out in two consistent rows at
+every viewport size: track name with queue actions, then timing and status
+details. The current status covers only the on-air to
 next-track pair, so review the usefulness and cost of per-join status before
 adding it. Make status states legible beyond color alone and distinguish a
 missing or stale Beat Grid from a present grid without a suitable seam window.
