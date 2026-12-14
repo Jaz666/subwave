@@ -1,11 +1,21 @@
 # Liquidsoap 2.4.6
 
-Both the broadcast and AIO images run the stock upstream
-`savonet/liquidsoap:v2.4.6` release, pinned by its multi-platform manifest
-digest. Keep the `liquidsoap` stage identical in both Dockerfiles; CI compares
-the two executables.
+The broadcast and AIO images rebuild the Liquidsoap 2.4.6 executable
+from commit `f46fec438704476364db20e9fdff00553eb06e81` with
+[`cross.patch`](cross.patch). Both Dockerfiles pin the same upstream builder
+and runtime by digest. CI compares the executables. A cold build needs
+access to GHCR, GitHub and the opam package cache. The compiler and
+source stay in the build stage.
 
-Two things travel with the base-image swap, both under the encoders:
+The patch makes the crossfade buffer consumer account for samples already
+cached after a partial read. Without it, a transition that ends partway
+through a frame can cause up to 881 samples to be lost at the beginning
+of the next transition buffer. See the
+[station reconstruction](../../docs/plans/2026-12-07-new-style-stems-reimplementation-plan.md#investigate-the-opening-dip-or-micro-stutter).
+When replacing the patch, compare source positions on both sides of the
+buffer switch as well as the overlap itself.
+
+Runtime dependencies:
 
 - **Icecast-KH comes back through deb-multimedia.** The 2.4.5 base image
   shipped with the deb-multimedia repository configured, so the runtime's
@@ -19,15 +29,12 @@ Two things travel with the base-image swap, both under the encoders:
   rotates its keyring: their pool keeps only the current
   `deb-multimedia-keyring` package, so a source build fails at the `ADD` until
   the URL and both hashes are updated.
-- **Liquidsoap's codec stack changes shape.** The old image decoded and encoded
-  through DMO's dynamically linked FFmpeg 7.1.4, with DMO's libfdk-aac 2.0.3 and
-  DMO's lame. The stock 2.4.6 executable bundles a static FFmpeg 8 and fdk-aac,
-  but still links Debian's libmp3lame0, libopus0, libflac and libvorbis
-  dynamically, so the image's apt state is still part of the MP3, Opus and FLAC
-  encoders. DMO also ships libmp3lame0 (`1:3.100-dmo3`), and the DMO pin above
-  keeps it on Debian's build (`3.100-6`), as it does the AIO's CLI `ffmpeg`.
-  MP3 encoding therefore moves from DMO's lame to Debian's, both the same
-  upstream 3.100.
+- **Codec libraries.** The pinned October 2026 release builder includes
+  `ffmpeg-liquidsoap 9.0.2+liquidsoap.2`. Its static libavcodec and
+  libavformat versions (63.1.102) match the stock 2.4.6 executable on
+  amd64. The older March compiler image links against shared FFmpeg 7
+  libraries instead. Keep the release builder when updating this patch.
+  Regenerate the standard library cache after replacing the executable.
 
 2.4.6 is the minimum, for two upstream fixes:
 
@@ -35,7 +42,7 @@ Two things travel with the base-image swap, both under the encoders:
   with #5336 and #5342). On 2.4.5 a long-running station spends an increasing
   share of CPU walking unifier reference chains, and a restart clears the chains
   without fixing their growth. Earlier SUB/WAVE images rebuilt 2.4.5 from source
-  with #5257 backported; 2.4.6 ships it, so the source build is gone.
+  with #5257 backported; 2.4.6 includes that fix.
 - **Lost partial frame after `cross`** (#5296). On 2.4.5, `sequence` drops the
   first chunk of the incoming source when the source before it ends partway
   through a 20 ms frame. Every `dj_transition` ends in a `sequence`, so the
