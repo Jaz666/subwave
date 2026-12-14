@@ -15,14 +15,21 @@ export interface ClipSeamCues {
   inCueSec: number;  // Y's liq_cue_in
 }
 
-const round3 = (x: number) => Math.round(x * 1000) / 1000;
+// Millisecond rounding moves a 44.1 kHz splice by up to 22 samples.
+// Liquidsoap truncates fractional samples. Round up to the next microsecond
+// so an exact sample boundary stays in its intended frame. Ignore arithmetic
+// noise when adding or subtracting the overlap at a whole microsecond.
+function cueSeconds(seconds: number): number {
+  const micros = seconds * 1_000_000;
+  return Math.ceil(micros - Math.abs(micros) * Number.EPSILON * 2) / 1_000_000;
+}
 
 export function clipSeamCues(
   render: { blendStartSec: number; inCueSec: number },
   crossSec: number = CLIP_SEAM_CROSS_SEC,
 ): ClipSeamCues {
   return {
-    outCueSec: round3(render.blendStartSec + crossSec),
-    inCueSec: round3(render.inCueSec - crossSec),
+    outCueSec: cueSeconds(render.blendStartSec + crossSec),
+    inCueSec: cueSeconds(render.inCueSec - crossSec),
   };
 }

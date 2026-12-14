@@ -1780,7 +1780,10 @@ def dj_transition(a, b) =
     end
   b_source =
     if aligned then
-      sequence(merge=true, [blank(duration=b_delay), b_source])
+      # blank truncates to samples. Round the microsecond cue correction
+      # to the nearest sample, keeping the fade and metadata clocks intact.
+      wait = b_delay + 0.5 / float(audio.samplerate())
+      sequence(merge=true, [blank(duration=wait), b_source])
     else
       b_source
     end
