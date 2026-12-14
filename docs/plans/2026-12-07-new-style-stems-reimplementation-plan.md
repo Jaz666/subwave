@@ -286,12 +286,12 @@ transition until refreshed. The Mixing Desk status must distinguish missing
 or stale source evidence from a current grid with no suitable window.
 
 **Targeted refresh implementation status (14 December).** Selective port to
-the PR checkout is in progress. The implementation includes a per-track
-refresh marker, conservative startup backfill for known grid/source-size
-mismatches, pick-time refresh, and operator bulk refresh controls on Stems and
-Start Tagging → Re-scan. Pause/cancel and refresh completion behavior still
-need verification on the candidate; do not treat the UI presence as proof the
-refresh completed correctly.
+the PR checkout is committed and pushed to PR #12. The implementation
+includes a per-track refresh marker, conservative startup backfill for known
+grid/source-size mismatches, pick-time refresh, and operator bulk refresh
+controls on Stems and Start Tagging → Re-scan. Pause/cancel and refresh
+completion behavior still need verification on the candidate; do not treat
+the UI presence as proof the refresh completed correctly.
 
 **Retagging root cause and acceptance semantics (14 December).** Retagging
 can change genres and rewrite container bytes, so there are two independent
@@ -355,6 +355,16 @@ joins are observed.
   examples without holding the PR open indefinitely for another occurrence.
   The [Marvo Ging → Hideaway → Killer capture](../investigations/2026-12-08-stembeats-odd-transitions.md)
   records an earlier report with no confirmed cause.
+
+**Candidate check status (14 December, `7b357bb60`).** Scoped ESLint passed
+for the changed controller and web files; the controller reports one existing
+`no-explicit-any` warning in `library-db/tracks.ts`. Full controller and web
+typechecks remain blocked by errors elsewhere in this PR checkout, including
+missing grid-tempo exports/files and unrelated Dash modules. The audio/test
+suites and browser flows have not been run on this candidate, so section G
+remains open. This branch was pushed to
+[Jaz666/subwave PR #12](https://github.com/Jaz666/subwave/pull/12); no station
+rebuild was performed.
 
 ### When to send the first PR
 
