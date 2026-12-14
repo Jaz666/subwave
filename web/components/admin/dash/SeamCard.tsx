@@ -219,7 +219,7 @@ export function SeamCard({
       typeof track.duration === 'number' ? fmtTime(track.duration) : '',
     ].filter(Boolean).join(' · ');
     return (
-      <div className={cn('group grid min-w-0 grid-cols-[minmax(0,1fr)_6.5rem] items-center gap-x-2 gap-y-1 py-1', compact ? 'text-[11px]' : 'text-[12px]')}>
+      <div className={cn('group grid min-w-0 grid-cols-[minmax(0,1fr)_6.5rem] items-center gap-x-2 gap-y-2 py-1', compact ? 'text-[11px]' : 'text-[12px]')}>
         <div className="flex min-w-0 items-center gap-2">
           <span aria-hidden="true" className={cn('size-2 shrink-0 border', track.requestedBy ? 'border-vermilion bg-vermilion' : 'border-ink/40')} />
           <span className="mono-num shrink-0 text-[10px] text-muted">{String(index + 1).padStart(2, '0')}</span>
