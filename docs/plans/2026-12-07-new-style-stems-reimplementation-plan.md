@@ -268,6 +268,30 @@ Mixing Desk status must report missing or stale source evidence distinctly
 from a current grid with no suitable window; do not render a missing/stale
 grid as “not suitable”.
 
+**Retagging root cause and acceptance semantics (14 December).** Retagging
+can change genres and rewrite container bytes, so there are two independent
+effects. Genre changes legitimately change the dance-genre eligibility count;
+they do not delete cue rows. Byte changes invalidate whole-track Beat Grids
+and their fitted Stem Beats cues, which must refresh before Stem Beats can arm.
+The explicit `--accept-replaced` choice means the operator has confirmed that
+the decoded audio did not change. Previously this kept the acoustic fields
+but left their complete-file SHA/size provenance stale. Regular Stem Blend
+then rejected an otherwise valid outgoing tail against the refreshed whole
+grid, even though the retag-only rewrite was accepted. Pilots — Goldfrapp was
+one observed case: the grid byte count matched the current file, but saved
+outro provenance differed by 1,006 bytes and SHA; Pilots → Drinking in L.A.
+therefore planned no blend.
+
+The fix preserves the old fingerprint and records the operator attestation on
+complete head/tail acoustic provenance. Blend planning and saved-grid tempo
+review may reuse that acoustic evidence only when this marker is present.
+Whole-track grids remain strict: current byte count and mixer source checks
+still apply, and stale grids/cues are regenerated. Confirm this behavior for
+tag-only changes with changed size and same size, for genuinely replaced audio
+using `--confirm-replaced`, and for a successful post-refresh Stem Blend. The
+operator-facing instructions must make clear that `--accept-replaced` is
+appropriate only when the decoded audio is unchanged.
+
 The selected refresh of previously cue-prepared tracks with changed source
 sizes was interrupted when the controller was rebuilt. Job progress and the
 selected batch are in memory only; successful per-track grid/cue writes remain

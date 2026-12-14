@@ -515,9 +515,28 @@ export function acceptReplacedFiles(
   const d = requireDb();
   const setSize = d.prepare('UPDATE tracks SET file_size = ? WHERE id = ?');
   const clearStems = d.prepare('UPDATE tracks SET stems_at = NULL, stems_tail_misses = NULL WHERE id = ?');
+  const attestAcousticSources = d.prepare(`UPDATE tracks SET
+    grid_provenance_json = CASE
+      WHEN json_valid(grid_provenance_json)
+        AND json_type(grid_provenance_json, '$.source.sha256') = 'text'
+        AND json_type(grid_provenance_json, '$.source.complete') = 'true'
+      THEN json_set(grid_provenance_json, '$.source.acceptedAudioUnchanged', json('true'))
+      ELSE grid_provenance_json END,
+    outro_json = CASE
+      WHEN json_valid(outro_json)
+        AND json_type(outro_json, '$.gridProvenance.source.sha256') = 'text'
+        AND json_type(outro_json, '$.gridProvenance.source.complete') = 'true'
+      THEN json_set(outro_json, '$.gridProvenance.source.acceptedAudioUnchanged', json('true'))
+      ELSE outro_json END
+    WHERE id = ?`);
   let resent = 0;
   d.transaction(() => {
     for (const [id, fileSize] of files) {
+      // Keep the measured fingerprint intact, but record that the operator
+      // explicitly accepted this replacement as tag/container-only. This lets
+      // consumers reuse acoustic evidence while still forcing byte-stamped
+      // whole-track grids and stem windows to refresh when their sizes changed.
+      attestAcousticSources.run(id);
       const size = positiveInt(fileSize);
       if (size != null) {
         setSize.run(size, id);

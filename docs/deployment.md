@@ -234,7 +234,12 @@ until the next run starts. Until you answer, every walk finds the same files
 again and raises it again, and any real replacement waits with them.
 
 **The audio did not change** (only tags or dates did). Accept the files. This
-keeps their analysis and stems, and they are not found again:
+keeps acoustic analysis, records that the changed container bytes were
+explicitly accepted as the same audio, and prevents the files being found
+again. Whole-track Beat Grids and Stem Beats cues still need a current source;
+they refresh as tracks are prepared. Stem windows whose recorded file size
+changed are separated again. Corrected genres can also change how many tracks
+pass the Stem Beats dance-genre filter without deleting their cue records:
 
 ```bash
 curl -u "$ADMIN_USER:$ADMIN_PASS" -X POST https://radio.example.com/api/library/reconcile \

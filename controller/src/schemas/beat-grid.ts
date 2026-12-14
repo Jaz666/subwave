@@ -19,6 +19,11 @@ export const beatGridProvenanceSchema = z.object({
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
     bytes: z.number().int().nonnegative(),
     complete: z.boolean().nullable(),
+    // --accept-replaced is an operator attestation that a container/tag rewrite
+    // changed the file fingerprint but not its decoded audio. Keep the old
+    // fingerprint for auditability; consumers may honor this only for acoustic
+    // measurements, never as a current whole-file grid fingerprint.
+    acceptedAudioUnchanged: z.literal(true).optional(),
   }).optional(),
 }).refine(v => v.windowEndMs > v.windowStartMs);
 

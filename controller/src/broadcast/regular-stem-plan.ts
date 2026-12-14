@@ -36,7 +36,8 @@ export function planRegularStemBlend(
 ) {
   const outroSource = out.outro?.gridProvenance?.source;
   if (outroSource?.complete
-    && (outroSource.sha256 !== outGrid.source.sha256 || outroSource.bytes !== outGrid.source.bytes)) return null;
+    && (outroSource.sha256 !== outGrid.source.sha256 || outroSource.bytes !== outGrid.source.bytes)
+    && outroSource.acceptedAudioUnchanged !== true) return null;
   const tailCurve = out.outro?.loudnessCurve;
   const measuredEnd = out.decodedDurationMs != null && out.edgeTailMs != null
     ? out.decodedDurationMs - out.edgeTailMs

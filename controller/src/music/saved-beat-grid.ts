@@ -42,7 +42,8 @@ export function savedTempoGrid(row: SavedTempoRow) {
   if (!grid || !row.headProvenance || row.tempo_source_sha === grid.source.sha256) return grid;
   try {
     const source = parseBeatGridProvenance(JSON.parse(row.headProvenance))?.source;
-    return source?.complete && source.sha256 !== grid.source.sha256 ? null : grid;
+    return source?.complete && source.sha256 !== grid.source.sha256
+      && source.acceptedAudioUnchanged !== true ? null : grid;
   } catch {
     return null;
   }
