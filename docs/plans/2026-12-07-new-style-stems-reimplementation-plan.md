@@ -102,6 +102,18 @@ that the audio fixes resolve the symptom.
   cancel, restart, source replacement and backfill contention. Retain completed
   records. Count each track once. No retired V1/Sub/Beats prep or preview
   endpoints. Delay Demucs extraction until a compatible pair is selected.
+- [ ] **Design and usability review — Stems page.** Review the whole Stems
+  workflow, including settings, cue-ready browsing, track selection and
+  preparation/refresh jobs. Check that the purpose and status of each area are
+  clear, the common tasks are easy to find, busy/empty/error states explain the
+  next action, and the layout works at narrow and desktop widths with keyboard
+  and screen-reader use.
+- [ ] **Design and usability review — Start Tagging → Re-scan.** Review the
+  retagged-track refresh option in context with the other re-scan actions.
+  Check that its scope is clear and distinct from full-library analysis/tagging,
+  that its pause/cancel and progress states are understandable, and that it is
+  discoverable and usable at narrow and desktop widths with keyboard and
+  screen-reader use.
 - [ ] Test album/artist/track search, playlist scope, both cue directions,
   No Cues, unscanned hidden by default and **Missing Head/Tail Cue** matching
   exactly one missing side. Verify the list refreshes after a scan. Check
