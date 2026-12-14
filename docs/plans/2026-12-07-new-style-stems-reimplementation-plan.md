@@ -59,9 +59,9 @@ timing, cached-sample preservation, and targeted retag refresh were ported
 with the PR branch’s existing settings, Stems page bulk
 rescan, and Library Tagging Re-scan. The branch-wide difference includes many
 unrelated station commits, so those were excluded. The retag refresh still
-needs candidate verification below. The station’s single post-rebuild
-transition without a detected stutter is listening evidence only, not proof
-that the audio fixes resolve the symptom.
+needs candidate verification below. Jaz later confirmed multiple post-rebuild
+Stem Blend transitions with no audible stutter and considers the playback
+issue resolved; the exact pairs and station revision were not recorded.
 
 ### Basic behaviour to demonstrate
 
@@ -372,31 +372,34 @@ the refreshed source evidence and cue status as those tracks reach the queue.
 `STEM_SEAM_MODES=controller STEM_SEAM_P_TRIMS=441 STEM_SEAM_STATIONS=0.1 STEM_SEAM_Y_FORMATS='flac mp3' ANALYZER_IMAGE=ghcr.io/perminder-klair/subwave-analyzer-cuda:latest bash scripts/stem-seam-test.sh`
 passed both synthetic single-clip cases on Liquidsoap 2.4.6. Worst beat
 error was 0.2 ms (limit 5 ms) and incoming placement passed the two-sample
-limit. Split lead → entry and the reported live dip remain unverified.
+limit. The offline test did not exercise split lead → entry; the later live
+Stem Blend listening reported no audible stutter, but no isolated sample was
+captured.
 
-**14 December live listening update.** After the station rebuild, one
-transition played without a stutter being detected. This is an encouraging
-observation, not a confirmed fix: the sample is one transition and not a Stem
-transition. No further Stem transitions are expected while the library refresh
-is running. Resume the bounded Stem playback check when the refresh completes;
-record the pair and revision, and keep the cause unresolved until the relevant
-joins are observed.
+**14 December live listening confirmation.** After the station rebuild, Jaz
+heard multiple Stem Blend transitions without an audible stutter and considers
+the issue resolved. The earlier single non-Stem transition without a stutter
+was inconclusive; the later Stem Blend listening is the resolving evidence.
+Exact pairs and the running revision were not recorded, and no captured sample
+was compared, so retain the bounded capture procedure below if the symptom
+returns.
 
-- [ ] Run a bounded playback check of the original track → lead clip, lead →
-  entry and entry → incoming track separately. Three prior outgoing joins
-  differed by only 0.2–0.6 dB on average over about 0.4 s. A short discontinuity
-  can disappear in that average. Capture pair, airing time, rendered lead,
-  stream samples, mixer timestamps, Desk view and listener offset if it recurs.
-  Compare the actual audio and display separately. The Desk shows source
-  detail. The delayed fades in section 2 occur inside a blend.
-- [ ] Fix a reproducible playback defect before submission. If the bounded
-  checks pass and the intermittent symptom cannot be reproduced, document
-  the tested cases and the remaining uncertainty in the PR. Keep collecting
-  examples without holding the PR open indefinitely for another occurrence.
+- [ ] If the symptom returns, run a bounded playback check of the original
+  track → lead clip, lead → entry and entry → incoming track separately. Three
+  prior outgoing joins differed by only 0.2–0.6 dB on average over about 0.4 s.
+  A short discontinuity can disappear in that average. Capture pair, airing
+  time, rendered lead, stream samples, mixer timestamps, Desk view and
+  listener offset if it recurs. Compare the actual audio and display separately.
+  The Desk shows source detail. The delayed fades in section 2 occur inside a
+  blend.
+- [x] Resolve the reported live stutter before submission. Jaz reports that
+  multiple post-rebuild Stem Blend transitions played without audible stutter
+  and considers the issue resolved. Keep collecting examples if it recurs;
+  the exact pairs and revision were not recorded.
   The [Marvo Ging → Hideaway → Killer capture](../investigations/2026-12-08-stembeats-odd-transitions.md)
   records an earlier report with no confirmed cause.
 
-**Candidate check status (14 December, `7b357bb60`).** Scoped ESLint passed
+**Candidate check status (14 December, `8823900aa`).** Scoped ESLint passed
 for the changed controller and web files; the controller reports one existing
 `no-explicit-any` warning in `library-db/tracks.ts`. Full controller and web
 typechecks remain blocked by errors elsewhere in this PR checkout, including
