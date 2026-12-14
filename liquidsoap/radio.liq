@@ -1014,14 +1014,14 @@ def dj_transition(a, b) =
   # it on Y (liq_clip_cue_late); here Y waits that much longer, so its first
   # sample meets the clip at the same instant of Y. An MP3 with a LAME header
   # lands EARLY by its encoder delay (#2077): the stamp is negative and Y waits
-  # that much less, out of clip_seam_slack. Read only when the OUTGOING side is
-  # the clip: X -> clip and every other seam are untouched. Bounded
-  # (-(slack - frame) < late < min(lead, 0.15s)): the buffer can be a frame
-  # short of lead + slack, and an earlier Y would need more than it holds.
-  # Anything else is logged and ignored.
+  # that much less, out of clip_seam_slack. When Y itself hands off to
+  # another clip, its decoded source is still offset by the same amount.
+  # Reverse the correction on exit so the new clip meets Y's actual audio.
   cue_late =
     if a.metadata["subwave_clip"] == "1" then
       float_of_string(default=0., b.metadata["liq_clip_cue_late"])
+    elsif b.metadata["subwave_clip"] == "1" then
+      0. - float_of_string(default=0., a.metadata["liq_clip_cue_late"])
     else 0. end
   cue_early_max = clip_seam_slack - frame.duration()
   seam_lead =
@@ -1123,10 +1123,19 @@ def dj_transition(a, b) =
   # stab at full level. Loop takes NO fader here: it captures the raw outgoing
   # bar and applies its own complementary ride after the cascade; the hot fade
   # made every loop transition jump in level at its start.
-  # A delayed clip seam (b_delay > 0) fades the outgoing side over the lead
-  # too, so both fades start where the clip enters and sum to unity; over the
-  # full d it was already down to (d - b_delay)/d when the clip came in (0.75,
-  # -2.5 dB, at the 0.4s/0.3s clip seam; arithmetic for linear fades).
+  # On 2.4.6 fade.out starts reducing this short buffer before the
+  # delayed incoming audio arrives. Hold the outgoing gain through the wait.
+  # The incoming clock starts after blank(), at the first clip sample.
+  aligned = b_delay > 0. and not (jingle_in or jingle_out)
+  def clip_fade(~rising, s) =
+    def gain() =
+      start = if rising then 0. else b_delay end
+      x = (source.elapsed(s) - start) / (d - b_delay)
+      x = min(1., max(0., x))
+      if rising then x else 1. - x end
+    end
+    amplify(override=null, gain, s)
+  end
   a_fade = d - b_delay
   a_source =
     if jingle_out then
@@ -1137,6 +1146,8 @@ def dj_transition(a, b) =
       fade.out(duration=a_fade, type="log", initial_metadata=a.metadata, a.source)
     elsif looping then
       a.source
+    elsif aligned then
+      clip_fade(rising=false, a.source)
     elsif equal_power_seam then
       equal_power_fade(span=d, rising=false, a.source)
     else
@@ -1682,14 +1693,11 @@ def dj_transition(a, b) =
   # outgoing still up when the incoming arrives; here it is already gone. For
   # d <= 10, chop_dd == d and the render is byte-identical.
   b_fade = if chopping then chop_dd else d end
-  # A clip seam's incoming side waits b_delay (CLIP SEAM ALIGNMENT above) and
-  # fades over the lead, so both fades still end together. b_delay > 0 only on
-  # a clip seam, which equal_power_seam never takes, so the equal-power branch
-  # always spans the full d.
-  b_fade = if b_delay > 0. then d - b_delay else b_fade end
   b_source =
     if jingle_in or jingle_out then
       b.source
+    elsif aligned then
+      clip_fade(rising=true, b.source)
     elsif equal_power_seam then
       equal_power_fade(span=b_fade, rising=true, b.source)
     else
@@ -1771,7 +1779,7 @@ def dj_transition(a, b) =
       b_source
     end
   b_source =
-    if b_delay > 0. and not (jingle_in or jingle_out) then
+    if aligned then
       sequence(merge=true, [blank(duration=b_delay), b_source])
     else
       b_source
