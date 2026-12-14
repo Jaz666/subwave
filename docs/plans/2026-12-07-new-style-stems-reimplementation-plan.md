@@ -121,35 +121,26 @@ checked before these two review items can be closed. Impeccable’s detector
 reported no findings for the page, cue list and shared grid controls. The audit
 launcher did not recognize its documented `audit` command, so the checks were
 performed directly against the components, shared button styles and theme
-tokens. The implementation uses shared color tokens, labelled native form
-controls, visible focus rings, and status icons with text alternatives.
+tokens. The code-only audit initially rated the surface **15/20 (Good)**.
 
-- **P1 · Settings error looks like Legacy mode.** If `/settings` fails,
-  `transitions` is undefined, `newStyle` becomes false and the page selects the
-  “Legacy Stems are active” panel. The settings error message is rendered only
-  inside the New Style panel, so it is hidden in this path. Show loading/error
-  states before deriving or displaying a Stems mode.
-- **P1 · Retag refresh has no disabled explanation.** The refresh panel is
-  always shown, but its action is disabled when whole-track Beat This is off.
-  In retagged mode the shared control hides the normal Legacy-grid explanation,
-  leaving users with a count and disabled button. Explain the prerequisite and
-  link to the setting; add a loading message while its status query is pending.
-- **P2 · Start Tagging moves job controls after start.** The retag-specific
-  option is clearly named inside the Re-scan disclosure, but starting it closes
-  the modal. Pause/cancel controls then live on the Stems page. Say where to
-  find the running job or keep accessible controls with the active job.
-- **P2 · Small touch targets.** Cue-list buttons use a 36 px minimum height.
-  The layout wraps well at narrow widths, but increasing common tap targets
-  toward 44 px would make queue, page and selection actions easier on phones.
+**Landing-page revision (14 December).** When New Style is inactive, the Stems
+page now explains Stem Blend and Stem Beats in operator terms, states their
+grid/preparation requirements and fallback behavior, and links to Stems and
+Beat Grid settings. Retagged-track refresh is secondary and appears only when
+tracks are waiting or its job is active. Loading and settings-error states no
+longer imply that Legacy mode is active; refresh-disabled and grid-status
+states explain how to recover. The earlier claim that Start Tagging closes
+after starting the refresh was incorrect: its retagged refresh control has no
+close callback, so its progress and pause/cancel controls remain in the modal.
 
-The code audit rates the surface **16/20 (Good)**: accessibility 3, performance
-3, responsive behavior 3, theming 3, implementation integrity 4. Count
-aggregation re-scans the full candidate list on frequent job-status renders;
-consider one memoized pass if library sizes make it noticeable. Theme tokens
-and semantic status labels are used, though custom-theme contrast still needs
-visual review. No Stems screenshot fixture was found, and this candidate could
-not be confirmed in a running browser during this pass. Keep both design-review
-checkboxes open until desktop/mobile and keyboard checks are completed.
+Remaining review work: cue-list buttons still have a 36 px minimum height;
+desktop/mobile layout, touch, keyboard and screen-reader checks are pending.
+Count aggregation still re-scans the full candidate list on frequent job
+status renders and can be memoized if it is noticeable. Theme tokens and
+semantic labels are used, but custom-theme contrast needs visual review. No
+Stems screenshot fixture or local browser runner was available during this
+pass. Keep both design-review checkboxes open until rendered desktop/mobile
+and keyboard checks are completed; the initial score has not been recalculated.
 
 - [ ] Test album/artist/track search, playlist scope, both cue directions,
   No Cues, unscanned hidden by default and **Missing Head/Tail Cue** matching

@@ -58,6 +58,21 @@ type BeatGridStatus = {
 
 const formatMs = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
+function jobStatusLabel(job: Job): string {
+  if (job.status === 'running') {
+    if (job.paused) return 'Paused after current track';
+    if (job.waiting) return 'Waiting for the analyzer';
+    if (job.kind === 'retagged-refresh') return 'Refreshing retagged tracks';
+    if (job.kind === 'stem-beats') return 'Preparing Stem Beats cues';
+    if (job.kind === 'stem-beats-selection') return 'Preparing selected tracks';
+    return 'Preparing Beat This grids';
+  }
+  if (job.status === 'cancelling') return 'Cancelling after the current track';
+  if (job.kind === 'stem-beats') return `Stem Beats cue prep ${job.status}`;
+  if (job.kind === 'retagged-refresh') return `Retagged-track refresh ${job.status}`;
+  return `Last grid job ${job.status}`;
+}
+
 export default function StemsPage() {
   const { adminFetch, hydrated, needsAuth } = useAdminAuth();
   const ready = hydrated && !needsAuth;
@@ -68,8 +83,10 @@ export default function StemsPage() {
   const transitions = settings.data?.values?.transitions;
   const stemsOn = transitions?.stemsEnabled !== false;
   const newStyle = transitions?.stemsStyle === 'new-style';
+  const newStyleActive = stemsOn && newStyle;
   const beatsOn = transitions?.newStyleStemBeats === true;
   const stemsSettingsUrl = settingsHref('stems', 'stems');
+  const beatGridSettingsUrl = settingsHref('library', 'beat-grids');
   const grids = useAdminQuery<BeatGridStatus>({
     key: ['library', 'beat-grids'], adminFetch, enabled: ready,
     refetchInterval: query => {
@@ -149,35 +166,54 @@ export default function StemsPage() {
     }
   };
 
-  if (!ready || settings.isPending) return null;
+  if (!ready) return null;
+  if (settings.isPending) return <div className="grid min-w-0 gap-5">
+    <header><h1 className="font-display text-3xl font-bold text-ink">Stems</h1></header>
+    <p className="text-sm text-muted" role="status">Loading Stems settings…</p>
+  </div>;
+  if (settings.isError || !transitions) return <div className="grid min-w-0 gap-5">
+    <header><h1 className="font-display text-3xl font-bold text-ink">Stems</h1></header>
+    <section className="grid gap-3 border border-ink p-4" aria-labelledby="stems-settings-error-title">
+      <h2 id="stems-settings-error-title" className="font-display text-lg font-bold">Stems settings unavailable</h2>
+      <p className="text-sm text-muted" role="alert">The current Stems mode could not be loaded, so this page can’t show which transition options are active.</p>
+      <Button variant="outline" className="min-h-11 justify-self-start" onClick={() => void settings.refetch()}>Retry settings</Button>
+    </section>
+  </div>;
 
   return <div className="grid min-w-0 gap-5">
     <header className="max-w-3xl">
       <h1 className="font-display text-3xl font-bold text-ink">Stems</h1>
-      <p className="mt-2 text-sm leading-relaxed text-muted">Blend instruments between compatible songs or bring suitable songs together on the beat. If a pairing doesn’t suit stems, the usual transition plays.</p>
+      <p className="mt-2 text-sm leading-relaxed text-muted">New Style offers two ways to shape a handoff: blend separated instrument parts or line the next track up to the beat. If a pairing isn’t suitable, the station plays its usual transition.</p>
     </header>
 
-    <section className="grid gap-2 border border-ink p-4" aria-labelledby="retagged-refresh-title">
-      <h2 id="retagged-refresh-title" className="font-display text-lg font-bold">Retagged-track refresh</h2>
-      <p className="text-sm text-muted">Refresh transition data for tracks marked during library reconciliation. Eligible Stem Beats cues refresh with their grids.</p>
-      <BeatGridAdvanced adminFetch={adminFetch} ready={ready} analysisOff={false} busy={jobRunning}
-        fixedRetagged showProgress={false} />
-    </section>
+    {!newStyleActive ? <section className="grid gap-4 border border-ink p-4" aria-labelledby="new-style-intro-title">
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
+        <div>
+          <h2 id="new-style-intro-title" className="font-display text-xl font-bold">Try New Style Stems</h2>
+          <p className="mt-1 max-w-3xl text-sm leading-relaxed text-muted">
+            {stemsOn
+              ? 'Legacy transitions are active. New Style adds two ways to make compatible track handoffs using separated vocals, drums, bass and other parts.'
+              : 'Stems are currently off. Turn them on and choose New Style to use either of these stem-based transitions.'}
+          </p>
+        </div>
+        <Button asChild className="min-h-11 sm:mt-1"><Link href={stemsSettingsUrl}><Settings2 size={16} />Open Stems settings</Link></Button>
+      </div>
 
-    {!stemsOn ? <section className="grid gap-4 border border-ink p-4 sm:grid-cols-[1fr_auto] sm:items-center" aria-labelledby="stems-off-title">
-      <div>
-        <h2 id="stems-off-title" className="font-display text-xl font-bold">Stems are off</h2>
-        <p className="mt-1 text-sm text-muted">Turn them on to use instrument blends and beat-matched transitions.</p>
+      <div className="grid gap-4 border-t border-separator-strong pt-4 sm:grid-cols-2">
+        <FeatureLine icon={AudioLines} title="Stem Blend"
+          description="Mixes vocals, drums, bass and other separated parts from both compatible tracks during the handoff. It uses the shared Beat This grid and saved analysis of the outgoing track’s ending; the station extracts stems when it picks a suitable pair." />
+        <FeatureLine icon={Disc3} title="Stem Beats"
+          description="Uses prepared beat positions near a track’s start or end to line up compatible tracks on the beat. Cue preparation uses the shared Beat This grid; audio separation waits until a suitable pair is picked." />
       </div>
-      <Button asChild className="min-h-11"><Link href={stemsSettingsUrl}><Settings2 size={16} />Open Stems settings</Link></Button>
-      <FeatureLine icon={AudioLines} title="Stem Blend" description="Carries instruments from one song into another." />
-      <FeatureLine icon={Disc3} title="Stem Beats" description="Matches compatible songs on the beat." />
-    </section> : !newStyle ? <section className="grid gap-3 border border-ink p-4 sm:grid-cols-[1fr_auto] sm:items-center">
-      <div>
-        <h2 className="font-display text-xl font-bold">Legacy Stems are active</h2>
-        <p className="mt-1 text-sm text-muted">Legacy keeps the upstream stem options and behavior.</p>
+
+      <div className="grid gap-2 border-t border-separator-strong pt-3">
+        <p className="text-sm text-muted">
+          Turn on Stem Blend, Stem Beats or both in Stems settings. Both use whole-track Beat This grids; enabling those grids is a separate one-way opt-in. Prepare transition data from Library Tagging, then use Start Tagging → Re-scan to refresh tracks after retagging.
+          {!grids.isPending && grids.data?.enabled === false && <> <Link className="font-semibold text-vermilion underline underline-offset-2" href={beatGridSettingsUrl}>Open Beat Grid settings</Link>.</>}
+          {grids.isPending && <> Checking Beat This grid status…</>}
+        </p>
+        {grids.isError && <p className="text-sm text-destructive" role="alert">Beat Grid status could not be loaded. <Link className="font-semibold underline underline-offset-2" href={beatGridSettingsUrl}>Open Beat Grid settings</Link> to check the setup.</p>}
       </div>
-      <Button asChild variant="outline" className="min-h-11"><Link href={stemsSettingsUrl}>Open Stems settings</Link></Button>
     </section> : <div className="grid gap-4">
       <section className="grid gap-3 border border-ink p-4" aria-labelledby="stem-beats-title">
         <div className="flex min-w-0 items-start gap-3">
@@ -211,8 +247,8 @@ export default function StemsPage() {
           {!candidates.isError && !candidates.isPending && <p className="text-xs text-muted" aria-live="polite">
             {scannedRows.length.toLocaleString()} of {candidateRows.length.toLocaleString()} eligible tracks scanned · {incomingRows.toLocaleString()} incoming · {outgoingRows.toLocaleString()} outgoing · {bothRows.toLocaleString()} with both · {noCueRows.toLocaleString()} with no cues
           </p>}
-          {activeJob && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border border-ink/25 px-3 py-2 text-xs text-muted" role="status">
-            <span className="font-semibold text-ink">{activeJob.status === 'running' ? (activeJob.paused ? 'Paused after current track' : activeJob.waiting ? 'Waiting for the analyzer' : activeJob.kind === 'retagged-refresh' ? 'Refreshing retagged tracks' : activeJob.kind === 'stem-beats' ? 'Preparing Stem Beats cues' : activeJob.kind === 'stem-beats-selection' ? 'Preparing selected tracks' : 'Preparing Beat This grids') : activeJob.status === 'cancelling' ? 'Cancelling after the current track' : activeJob.status === 'complete' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep complete' : activeJob.kind === 'retagged-refresh' ? 'Retagged-track refresh complete' : 'Last grid job complete') : activeJob.status === 'cancelled' ? (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep cancelled' : activeJob.kind === 'retagged-refresh' ? 'Retagged-track refresh cancelled' : 'Last grid job cancelled') : (activeJob.kind === 'stem-beats' ? 'Stem Beats cue prep failed' : activeJob.kind === 'retagged-refresh' ? 'Retagged-track refresh failed' : 'Last grid job failed')}</span>
+          {activeJob && activeJob.kind !== 'retagged-refresh' && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border border-ink/25 px-3 py-2 text-xs text-muted" role="status">
+            <span className="font-semibold text-ink">{jobStatusLabel(activeJob)}</span>
             {activeJob.kind === 'stem-beats'
               ? <span>{activeJob.cuesPrepared + activeJob.noCues + activeJob.cueSkipped + activeJob.cueFailed} / {activeJob.total} · {activeJob.cuesPrepared} cue-ready · {activeJob.noCues} no cues · {activeJob.cueSkipped} skipped · {activeJob.cueFailed} failed</span>
               : <span>{activeJob.ready + activeJob.sparse + activeJob.skipped + activeJob.failed} / {activeJob.total} · {activeJob.ready} ready · {activeJob.sparse} sparse · {activeJob.skipped} skipped · {activeJob.failed} failed</span>}
@@ -234,9 +270,23 @@ export default function StemsPage() {
             scanDisabled={!grids.data?.enabled || jobRunning} saveDisabled={jobRunning}
             adminFetch={adminFetch} onScanned={refreshAfterSelection} />
         </>}
-        {settings.isError && <p role="alert" className="text-sm text-destructive">Stem settings are unavailable.</p>}
       </section>
     </div>}
+    {((grids.data?.retaggedCount ?? 0) > 0 || activeJob?.kind === 'retagged-refresh') && <section className="border-t border-separator-strong pt-3" aria-labelledby="retagged-refresh-title">
+      <details open={activeJob?.kind === 'retagged-refresh' ? true : undefined}>
+        <summary id="retagged-refresh-title" className="cursor-pointer text-sm font-semibold text-ink">
+          Retagged-track refresh{grids.data?.retaggedCount ? ` · ${grids.data.retaggedCount.toLocaleString()} waiting` : ''}
+        </summary>
+        <p className="mt-2 max-w-3xl text-sm leading-relaxed text-muted">
+          Re-measure transition grids for tracks marked during library reconciliation. Eligible Stem Beats cues refresh with their grids. The job can be paused or cancelled; unfinished tracks remain marked for a later refresh.
+        </p>
+        {grids.isPending && <p className="mt-2 text-sm text-muted" role="status">Checking Beat This grid status…</p>}
+        {grids.isError && <p className="mt-2 text-sm text-destructive" role="alert">Beat Grid status could not be loaded. Reload this page before starting the refresh.</p>}
+        {grids.data?.enabled && <BeatGridAdvanced adminFetch={adminFetch} ready={ready} analysisOff={false} busy={jobRunning}
+          fixedRetagged showProgress />}
+        {grids.data && !grids.data.enabled && <p className="mt-2 text-sm text-muted">Enable whole-track Beat This grids before refreshing these tracks. <Link className="font-semibold text-vermilion underline underline-offset-2" href={beatGridSettingsUrl}>Open Beat Grid settings</Link>.</p>}
+      </details>
+    </section>}
     <V3AlertDialog
       open={bulkRescanOpen}
       onOpenChange={setBulkRescanOpen}
@@ -249,19 +299,17 @@ export default function StemsPage() {
   </div>;
 }
 
-function FeatureLine({ icon, title, description, status, state = 'unknown' }: {
+function FeatureLine({ icon, title, description }: {
   icon: LucideIcon;
   title: string;
   description: string;
-  status?: string;
-  state?: 'ready' | 'unavailable' | 'suitable' | 'verified' | 'unknown';
 }) {
-  return <div className="flex min-w-0 items-center gap-3 border-t border-ink/30 pt-3">
-    <MixingDeskStatusIcon icon={icon} label={`${title}: ${status ?? 'available'}`} state={state} />
-    <div className="min-w-0 flex-1 sm:flex sm:items-baseline sm:gap-3">
+  const FeatureIcon = icon;
+  return <div className="flex min-w-0 items-start gap-3">
+    <FeatureIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-[var(--accent)]" />
+    <div className="min-w-0">
       <h3 className="text-sm font-bold text-ink">{title}</h3>
-      <p className="text-xs text-muted">{description}</p>
+      <p className="mt-1 text-sm leading-relaxed text-muted">{description}</p>
     </div>
-    {status && <span className="text-xs text-muted">{status}</span>}
   </div>;
 }
