@@ -280,7 +280,11 @@ def mixer(radio_path, work):
     mapping = region.find("music = metadata.map")
     wiring = region[mapping:cross.end()] if mapping >= 0 else cross.group()
     with open(os.path.join(work, "cross.liq"), "w") as f:
-        f.write(wiring.replace("  dj_transition,", "  seam_transition,"))
+        # Normal playback delegates through the manual fade-out wrapper.
+        wiring, count = re.subn(r"^  (?:fade_out|dj)_transition,$", "  seam_transition,", wiring, flags=re.M)
+        if count != 1:
+            raise ValueError("Cannot identify the production cross callback")
+        f.write(wiring)
     print(float(default.group(1)))
 
 
