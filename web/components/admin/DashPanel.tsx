@@ -365,8 +365,8 @@ export default function DashPanel() {
         // the song after it while the outgoing tail and the jingle still
         // play, and the song can end during the skip's commit wait. So the
         // skip names its target and the controller refuses (409) unless the
-        // blocked track is what is on air: moot, or behind a jingle, which
-        // tells the operator to skip again in a few seconds.
+        // blocked track is what is on air: moot, behind a jingle, which tells
+        // the operator to skip again in a few seconds, or paused.
         const onAirId = await refetchOnAirId(queryClient);
         const decision = skipDecision({ targetId: target.id, onAirId });
         if (decision === 'skip') {
@@ -933,27 +933,27 @@ export default function DashPanel() {
         <TakeoverCard tz={tz} locale={locale} />
       </div>
 
-      {/* The audience, each across the page: what they asked for, then who
-          is in the room. */}
-      <RequestsCard requests={requests} err={reqErr} tz={tz} locale={locale} />
-      <ListenersCard conns={conns} err={connErr} />
+      {/* Who runs the station, and who is in the room: neither fills the page
+          alone. The Queue row's split, so the gutters meet. */}
+      <div className="stack-mobile grid grid-cols-[1.2fr_1fr] gap-4">
+        <BroadcastCard
+          mode={q.mode}
+          modeRecord={modeRecord ?? null}
+          autoPick={!!q.autoPick}
+          autoLink={!!q.autoLink}
+          busy={busy}
+          ready={!!status}
+          onMode={next => { void act('mode', '/dj/mode', { mode: next }, `${next} mode`); }}
+          onAutoPick={() => { void act('autopick', '/auto-pick', { on: !q.autoPick }, 'auto-pick'); }}
+          onAutoLink={() => { void act('autolink', '/dj/auto-link', { on: !q.autoLink }, 'auto-link'); }}
+          onRefresh={() => { void act('refresh', '/dj/refresh-playlist', {}, 'auto-playlist refresh'); }}
+          tz={tz}
+          locale={locale}
+        />
+        <ListenersCard conns={conns} err={connErr} />
+      </div>
 
-      {/* Master control: who runs the station, one strip across, last on
-          the page: it is set and then left alone. */}
-      <BroadcastCard
-        mode={q.mode}
-        modeRecord={modeRecord ?? null}
-        autoPick={!!q.autoPick}
-        autoLink={!!q.autoLink}
-        busy={busy}
-        ready={!!status}
-        onMode={next => { void act('mode', '/dj/mode', { mode: next }, `${next} mode`); }}
-        onAutoPick={() => { void act('autopick', '/auto-pick', { on: !q.autoPick }, 'auto-pick'); }}
-        onAutoLink={() => { void act('autolink', '/dj/auto-link', { on: !q.autoLink }, 'auto-link'); }}
-        onRefresh={() => { void act('refresh', '/dj/refresh-playlist', {}, 'auto-playlist refresh'); }}
-        tz={tz}
-        locale={locale}
-      />
+      <RequestsCard requests={requests} err={reqErr} tz={tz} locale={locale} />
 
       <AppsCard />
 
