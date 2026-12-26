@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planRegularStemBlend, tempoGapText } from '../src/broadcast/regular-stem-plan.js';
+import { blendOutro, planRegularStemBlend, tempoGapText } from '../src/broadcast/regular-stem-plan.js';
 import { handoverAffordable } from '../src/broadcast/stem-handover-plan.js';
 import { gridBpm } from '../src/music/bar-metre.js';
 import { beatThisModelSha256, type WholeTrackBeatGrid } from '../src/schemas/beat-grid.js';
@@ -46,6 +46,14 @@ test('regular blends reject mismatched acoustic provenance, tempo and trims', ()
     } },
   };
   assert.equal(planRegularStemBlend(mismatched, incoming, grid(), grid()), null);
+  const from = { ...mismatched.outro.gridProvenance.source, complete: true as const };
+  const stored = { ...mismatched.outro, blendRetag: { from, to: grid().source } };
+  const accepted = { ...mismatched, outro: blendOutro(stored, mismatched.outro) };
+  assert.ok(planRegularStemBlend(accepted, incoming, grid(), grid()));
+  const replaced = { ...grid(), source: { ...grid().source, sha256: 'c'.repeat(64) } };
+  assert.equal(planRegularStemBlend(accepted, incoming, replaced, grid()), null);
+  const stale = { ...stored, blendRetag: { from: replaced.source, to: grid().source } };
+  assert.equal(planRegularStemBlend({ ...accepted, outro: stale }, incoming, grid(), grid()), null);
   assert.equal(planRegularStemBlend(evidence, incoming, grid(), grid(600)), null);
   assert.equal(planRegularStemBlend(evidence, incoming, grid(), grid(), 160), null);
 });
@@ -251,12 +259,36 @@ test('a plan offers the renderer the bar lines a handover may use, each on the f
   }
 });
 
-test('no handover is offered where its beats cannot be counted, and the plain blend stands', () => {
-  // Three beats to a bar, and half time into full.
-  for (const plan of [matched(framed(120, { metre: 3 }), framed(120, { metre: 3 })), matched(framed(140), framed(70))]) {
-    assert.ok(plan);
-    assert.equal(plan.handover, undefined);
+test('at half or double time both songs are counted at the faster one\'s beat', () => {
+  for (const [outBpm, inBpm] of [[140, 70], [70, 140], [141.5, 70]]) {
+    const plan = matched(framed(outBpm), framed(inBpm));
+    assert.ok(plan?.handover, `${outBpm} into ${inBpm}`);
+    const { outgoingLines, incomingLines, doubled } = plan.handover;
+    assert.equal(doubled, true);
+    // Each side at the faster count of its own tempo, on the true beat.
+    for (const [lines, own] of [[outgoingLines, outBpm], [incomingLines, inBpm]] as const) {
+      const bar = 240 / (own < 100 ? own * 2 : own) * plan.sampleRate;
+      const steady = lines.filter(({ beat }) => beat !== null);
+      assert.ok(steady.length >= lines.length - 4, `${steady.length} of ${lines.length}`);
+      for (const { at, beat } of steady) {
+        assert.ok(Math.abs(beat! * 4 / bar - 1) < .003, `${beat! * 4} ${bar}`);
+        const bars = (at - 0.4 * plan.sampleRate) / bar;
+        assert.ok(Math.abs(bars - Math.round(bars)) * bar < .012 * plan.sampleRate, `${bars}`);
+      }
+    }
+    // As much of the slower song as a pair of close tempos hears of it.
+    assert.equal(incomingLines.length, 27);
+    // The blend it falls back to is the one it always was.
+    const bars = plan.incomingGrid!.bars_sec.length - 1;
+    assert.equal(bars, inBpm < 100 ? 4 : 16);
   }
+  assert.equal('doubled' in matched(framed(122), framed(120))!.handover!, false);
+});
+
+test('no handover is offered at three beats to a bar, and the plain blend stands', () => {
+  const plan = matched(framed(120, { metre: 3 }), framed(120, { metre: 3 }));
+  assert.ok(plan);
+  assert.equal(plan.handover, undefined);
 });
 
 test('listening for the singers is only asked for when separating that much leaves room', () => {
