@@ -1256,3 +1256,20 @@ test('the tail retake and the whole-file slice leave out rows the source does no
   await runAnalysisPass({ plan: (await tailRetakePlan())!, vocalBackfill: false });
   consistent();
 });
+
+
+test('transition tail retake preserves both saved tempo values', () => {
+  track('tempo-retake');
+  writeEdges('tempo-retake', 20_000);
+  db.writeFacetResults('tempo-retake', { source: 'full', tail: {
+    outro: { ...OUTRO, bpm: 123 }, tailSilenceMs: 500, tailStartMs: 213_500 } });
+  db.requireDb().prepare('UPDATE tracks SET tail_bpm=125 WHERE id=?').run('tempo-retake');
+  db.writeFacetResults('tempo-retake', { source: 'full', preserveTailTempo: true, tail: {
+    outro: { ...OUTRO, bpm: 130, startMs: 199_000 }, tailSilenceMs: 500, tailStartMs: 213_500 } });
+  const result = db.getTrack('tempo-retake')!;
+  assert.equal(result.tailBpm, 125);
+  assert.equal(result.outro?.bpm, 125); // Read mapping prefers the dedicated column.
+  const raw = db.requireDb().prepare("SELECT json_extract(outro_json,'$.bpm') AS bpm FROM tracks WHERE id=?").get('tempo-retake') as { bpm: number };
+  assert.equal(raw.bpm, 123);
+  assert.equal(result.outro?.startMs, 199_000);
+});

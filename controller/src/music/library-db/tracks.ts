@@ -1498,6 +1498,7 @@ export interface FacetWrite {
   // The tail was asked for without a placement (no edges stored): an
   // unmeasurable answer then stays due (deriveFacetRows).
   tailUnplaced?: boolean;
+  preserveTailTempo?: boolean;
 }
 
 function gridProvenanceJson(value: unknown): string | null {
@@ -1573,7 +1574,10 @@ export function writeFacetResults(id: string, w: FacetWrite): void {
           outro = kept;
         }
         // A fresh measurement off a proven end: overwrite, never COALESCE.
-        d.prepare('UPDATE tracks SET tail_bpm = NULL, outro_json = ?, tail_silence_ms = ?, tail_start_ms = ?, tail_version = ? WHERE id = ?').run(
+        const tempoUpdate = w.preserveTailTempo
+          ? "outro_json = json_set(?, '$.bpm', json_extract(outro_json, '$.bpm'))"
+          : 'tail_bpm = NULL, outro_json = ?';
+        d.prepare(`UPDATE tracks SET ${tempoUpdate}, tail_silence_ms = ?, tail_start_ms = ?, tail_version = ? WHERE id = ?`).run(
           outro ? JSON.stringify(outro) : null,
           finite(w.tail.tailSilenceMs) != null ? Math.max(0, Math.round(w.tail.tailSilenceMs as number)) : null,
           finite(w.tail.tailStartMs) != null ? Math.max(0, Math.round(w.tail.tailStartMs as number)) : null,
