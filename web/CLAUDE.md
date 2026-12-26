@@ -77,11 +77,19 @@ Next.js App Router + Tailwind. Read [`DEPENDENCIES.md`](DEPENDENCIES.md) before 
 
 ## Landing page and site header
 
-- The header's bar (nameplate, on-air chip and the ground behind them) never leaves the screen; only the sections fold, by `components/landing/headerFold.ts`, and only by transform, so the page under it never moves. Its ground is a real element with its own opaque `background-color` on touch screens and runs up past the top edge: iOS shows the page above a sticky bar, behind the clock, and a `backdrop-filter` there is re-blurred on every frame of a scroll.
-- A loop on the landing page animates transform or opacity only, and `PageStage.tsx` pauses it while its section is off screen (`data-offstage`). A scroll-driven animation is exempted there by name, because a paused one comes back out of step.
+- The header's bar (nameplate, Listen button and the ground behind them) never leaves the screen; only the sections fold, by `components/landing/headerFold.ts`, and only by transform, so the page under it never moves. Its ground is a real element with its own opaque `background-color` on touch screens and runs up past the top edge: iOS shows the page above a sticky bar, behind the clock, and a `backdrop-filter` there is re-blurred on every frame of a scroll.
+- A loop on the landing page animates transform or opacity only, and `PageStage.tsx` pauses it while its section is off screen (`data-offstage`). A scroll-driven animation has to be exempted there by name, because a paused one comes back out of step.
 - The paper grain is laid on without its blend mode on any page with the site header; the blend was over half the GPU cost of a scroll.
 - A link to a section of the landing page from the page itself is a plain `#id` anchor. A routed `/landing#id` reloads it at the top when it is being served at `/`.
+- `/cloud` (`components/cloud/`) is the landing page's language on the project's own host only. Prices and allowances come from the portal's catalog (`lib/cloud.ts`), never a copy here, and the page stands without them; `stops.ts` holds only which parts each plan takes on. A claim about a plan is one the portal's own pricing, terms or refunds page makes.
 - The Observatory showcase's records are invented, so their sleeves are drawn (`observatory/Sleeve.tsx`), never fetched.
+
+## Stations page
+
+- `/stations` (`components/stations/`) is a world receiver over a wall of cards, and the header's Listen button opens it on every install. An install that is not in the directory gets a link to its own `/listen` there, so its player is never lost.
+- One light runs through it, and it is a claim about real places: the map's night, the panel and each card come from the sun's position over the station's own coordinates (`world.ts`, tested), never the station's clock.
+- The dial's scroll position is the only truth about what is tuned (`Dial.tsx`); a pin, a card and the arrow keys move the strip, never the state. The radio is one `<audio>` (`useReceiver.ts`), connects to nothing until Listen is pressed, and follows the dial only once it has settled.
+- The cards are drawn in a new order each UTC day (`place.ts` `drawnFor`), so no station is always first. The dial runs west to east. `/stations.json` keeps its own order, which the app reads.
 
 ## Drawings
 
