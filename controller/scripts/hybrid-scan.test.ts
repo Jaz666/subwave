@@ -478,29 +478,43 @@ test('watcher checks transition time and rejects a replaced queue pair during an
   }
 });
 
-test('only a correction the size of a Basic error is saved, a jump or a wrong multiple stays a suggestion', async () => {
+test('an increase short of a double is saved, a near-double or more stays a suggestion', async () => {
   const { hybridDisposition } = await import('../src/music/hybrid-review-reason.js');
   for (const [basic, proposed, expected] of [
-    [117.5, 121.99, 'increase'], [100, 114.9, 'increase'], [100, 115.1, 'largeIncrease'],
-    [80, 120, 'largeIncrease'], [90, 120, 'largeIncrease'], [60, 175, 'largeIncrease'],
+    [117.5, 121.99, 'increase'], [80, 120, 'increase'], [90, 120, 'increase'], [89.1, 134.99, 'increase'],
+    [90, 170.9, 'increase'], [90, 171, 'nearDouble'],
     // Basic a few percent off, so its double is not exactly 2.
     [87, 174, 'nearDouble'], [83.35, 174, 'nearDouble'], [89.1, 174, 'nearDouble'],
+    [80, 168, 'nearDouble'], [80, 168.1, 'largeIncrease'], [60, 175, 'largeIncrease'],
   ] as const) assert.equal(hybridDisposition(basic, proposed, 'observed'), expected, `${basic} to ${proposed}`);
-  const cases = { 'off-double': [83.35, 174], 'one-and-half': [80, 120], 'old-large': [80, 120] } as const;
+  const cases = { 'one-and-half': [80, 120], 'off-double': [83.35, 174], 'past-double': [60, 175], 'edge-double': [90, 171] } as const;
   const ids = Object.keys(cases);
   for (const [id, [basic, grid]] of Object.entries(cases)) { addBasic(id, basic); addGrid(id, false, grid); }
-  // A preview stored as savable before the limit existed.
-  await run('preview', ['old-large']);
-  sql.exec(`UPDATE hybrid_observations SET evidence_json=json_set(evidence_json,'$.disposition','increase') WHERE track_id='old-large'`);
   const before = readings();
   const job = await guarded(ids);
-  assert.equal(job.total, 2);
-  assert.equal(job.applied, 0);
-  assert.equal(job.hybrid?.nearDouble, 1);
+  assert.equal(job.applied, 1);
+  assert.equal(job.hybrid?.nearDouble, 2);
   assert.equal(job.hybrid?.largeIncrease, 1);
+  assert.deepEqual(readTrack('one-and-half'), increased);
+  assert.equal(review.undoBpmScan(job.batch), 1);
   assert.deepEqual(readings(), before);
-  const listed = Object.fromEntries(scan.listHybridResults(0, 100).hybrid.map(r => [r.id, r.disposition]));
-  assert.partialDeepStrictEqual(listed, { 'off-double': 'nearDouble', 'one-and-half': 'largeIncrease', 'old-large': 'largeIncrease' });
+});
+
+test('a stored suggestion is judged by the limits of today, not the word it was saved under', async () => {
+  const cases = { 'was-large': [80, 120, 'largeIncrease'], 'was-savable': [83.35, 174, 'increase'] } as const;
+  const ids = Object.keys(cases);
+  for (const [id, [basic, grid]] of Object.entries(cases)) { addBasic(id, basic); addGrid(id, false, grid); }
+  await run('preview', ids);
+  for (const [id, [, , word]] of Object.entries(cases)) {
+    sql.prepare("UPDATE hybrid_observations SET evidence_json=json_set(evidence_json,'$.disposition',?) WHERE track_id=?").run(word, id);
+  }
+  const listed = Object.fromEntries(scan.listHybridResults(0, 500).hybrid.map(r => [r.id, r.disposition]));
+  assert.partialDeepStrictEqual(listed, { 'was-large': 'increase', 'was-savable': 'nearDouble' });
+  const job = await guarded(ids);
+  assert.equal(job.total, 1);
+  assert.equal(job.applied, 1);
+  assert.deepEqual(readTrack('was-large'), increased);
+  assert.equal(sql.prepare("SELECT bpm FROM tracks WHERE id='was-savable'").pluck().get(), 83.35);
 });
 
 test('an increase is still undone after its track moved to a new id, and so is the upgrade under it', async () => {
@@ -559,4 +573,67 @@ test('a preview that no longer matches is dropped, so the next scan measures it 
   assert.equal((await guarded(['drifted'])).hybrid?.deferred, 1);
   assert.deepEqual(readTrack('drifted'), basicReading);
   assert.equal((await guarded(['drifted'])).applied, 1);
+});
+
+test('an operator can accept any suggestion as listed, and undo it by itself', async () => {
+  const cases = { 'acc-small': [105, 120], 'acc-jump': [80, 120], 'acc-double': [62, 120], 'acc-lower': [150, 120], 'acc-fast': [170, 190] } as const;
+  const ids = Object.keys(cases);
+  for (const [id, [basic, grid]] of Object.entries(cases)) { addBasic(id, basic); addGrid(id, false, grid); }
+  // A Basic reading no scan has recorded.
+  sql.exec("DELETE FROM bpm_upgrade WHERE track_id='acc-jump'");
+  await run('preview', ids);
+  const before = ids.map(readTrack);
+  const suggested = (id: string) => scan.listHybridResults(0, 500).hybrid.some(r => r.id === id);
+  const savedRow = (id: string) => scan.listSavedHybrid(0, 500).hybrid.find(r => r.id === id);
+  const history = review.bpmScanHistory().map(h => [h.id, h.canUndo]);
+  for (const [id, [basic, grid]] of Object.entries(cases)) {
+    assert.ok(suggested(id));
+    assert.equal(review.decideHybrid(id, 'accept', basic, grid), true, id);
+    assert.deepEqual(readTrack(id), { ...basicReading, bpm: grid, track_bpm: grid, track_bpm_estimate: 'hybrid' });
+    assert.equal(suggested(id), false);
+    assert.partialDeepStrictEqual(savedRow(id), { basic, proposed: grid });
+    assert.equal(review.decideHybrid(id, 'accept', basic, grid), false, 'accepted once');
+  }
+  assert.deepEqual(review.bpmScanHistory().map(h => [h.id, h.canUndo]), history, 'Scan History and its undo target are untouched');
+  assert.equal(review.decideHybrid('acc-jump', 'undo', 80, 120), true);
+  assert.deepEqual(readTrack('acc-jump'), before[1]);
+  assert.equal(savedRow('acc-jump'), undefined);
+  assert.ok(savedRow('acc-double'), 'only that one was undone');
+  // Listed again for the operator, never saved again by a scan.
+  assert.ok(suggested('acc-jump'));
+  assert.equal(review.decideHybrid('acc-small', 'undo', 105, 120), true);
+  assert.equal((await guarded(ids)).applied, 0);
+  assert.equal(review.decideHybrid('acc-jump', 'accept', 80, 120), true);
+  for (const id of ids.slice(1)) assert.equal(review.decideHybrid(id, 'undo', 1, 1), true);
+  assert.deepEqual(ids.map(readTrack), before);
+});
+
+test('accept refuses anything but the suggestion the operator was shown', async () => {
+  const ids = ['shown', 'held-back', 'edited', 'regrid'];
+  for (const id of ids) { addBasic(id, 80); addGrid(id); }
+  addBasic('unassessed', 80);
+  addGrid('unassessed');
+  await run('preview', ids);
+  assert.equal(review.decideHybrid('shown', 'accept', 80, 121), false);
+  assert.equal(review.decideHybrid('shown', 'accept', 81, 120), false);
+  assert.equal(review.decideHybrid('unassessed', 'accept', 80, 120), false);
+  assert.equal(review.decideHybrid('shown', 'undo', 80, 120), false);
+  sql.exec(`UPDATE tracks SET head_bpm=99 WHERE id='edited';
+    UPDATE whole_track_beat_grids SET revision='replaced' WHERE track_id='regrid'`);
+  recordHeldRows(['held-back']);
+  for (const id of ['held-back', 'edited', 'regrid']) assert.equal(review.decideHybrid(id, 'accept', 80, 120), false, id);
+  recordHeldRows([]);
+  for (const id of [...ids, 'unassessed']) assert.equal(sql.prepare('SELECT bpm FROM tracks WHERE id=?').pluck().get(id), 80);
+});
+
+test('one automatic increase can be undone without the rest of its scan', async () => {
+  const ids = ['one-of', 'other-of'];
+  for (const id of ids) { addBasic(id, 105); addGrid(id); }
+  const job = await guarded(ids);
+  assert.equal(job.applied, 2);
+  assert.equal(review.decideHybrid('one-of', 'undo', 105, 120), true);
+  assert.deepEqual(readTrack('one-of'), basicReading);
+  assert.deepEqual(readTrack('other-of'), increased);
+  assert.equal(review.undoBpmScan(job.batch), 1);
+  assert.deepEqual(readTrack('other-of'), basicReading);
 });

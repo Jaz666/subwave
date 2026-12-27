@@ -1,4 +1,4 @@
-import type { IncreaseBatch } from './hybrid-upgrade.js';
+import { commitHybridChoice, savedHybridTempos, undoHybridIncreases, type IncreaseBatch } from './hybrid-upgrade.js';
 // Read-only by default. Keep the ready-grid protection on all normal
 // Librosa decisions, approvals and undo. A newer grid can arrive after upgrade.
 import { get as settings } from '../settings/store.js';
@@ -8,7 +8,7 @@ import { requireDb } from './library-db/handle.js';
 import { BPM_STAMP_SQL, BPM_VERSION, state } from './library-db/bpm-review.js';
 import { HYBRID_POLICY, noHybridOverrides } from './library-db/hybrid-observations.js';
 import { assessSavedHybrid } from './hybrid-shadow.js';
-import { hybridDisposition, MAX_HYBRID_INCREASE_BPM, MAX_HYBRID_INCREASE_RATIO } from './hybrid-review-reason.js';
+import { hybridDisposition, MAX_HYBRID_INCREASE_BPM, NEAR_DOUBLE_FROM } from './hybrid-review-reason.js';
 
 export function hybridCounts() {
   return { applied: 0, increase: 0, largeIncrease: 0, aboveCeiling: 0, nearDouble: 0, decrease: 0, agreement: 0, weak: 0, unsupported: 0, deferred: 0, outdated: 0, cached: 0 };
@@ -37,11 +37,12 @@ function available() {
     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hybrid_observations'").get();
 }
 
-// A stored preview can predate today's limits, so they are read again here
-// rather than trusting the word it was saved under.
-const savable = `json_extract(h.evidence_json,'$.disposition')='increase'
+// hybridDisposition's 'increase', read from the stored tempo and not from the
+// word a preview was saved under: that can predate today's limits.
+const savable = `json_extract(h.evidence_json,'$.decision.reason')='observed'
+  AND json_extract(h.evidence_json,'$.decision.bpm') > h.control
   AND json_extract(h.evidence_json,'$.decision.bpm') <= ${MAX_HYBRID_INCREASE_BPM}
-  AND json_extract(h.evidence_json,'$.decision.bpm') <= h.control * ${MAX_HYBRID_INCREASE_RATIO}`;
+  AND json_extract(h.evidence_json,'$.decision.bpm') < h.control * ${NEAR_DOUBLE_FROM}`;
 
 const writable = "u.track_id IS NOT NULL AND u.deferred_json IS NULL";
 type HybridRow = {
@@ -72,17 +73,50 @@ export async function assessHybridRow(row: HybridRow, active: () => boolean, bat
   return 'bpm' in result ? hybridDisposition(row.control, result.bpm, result.reason) : 'deferred';
 }
 
+// The suggestion as it stands now, or nothing: the same rules the listing reads.
+export function acceptHybrid(id: string, basic: number, proposed: number): boolean {
+  if (!available() || isHeld(id)) return false;
+  const db = requireDb();
+  return db.transaction(() => {
+    const row = db.prepare(`SELECT h.source_sha AS sourceSha, g.revision, g.model_sha256 AS modelSha,
+        json_extract(h.evidence_json,'$.decision.token') AS token
+      ${sources} JOIN hybrid_observations h ON ${current}
+      WHERE ${eligible()} AND g.model_sha256 IN (SELECT value FROM json_each(?)) AND t.id=? AND t.track_bpm=?
+        AND json_extract(h.evidence_json,'$.decision.reason')='observed' AND json_extract(h.evidence_json,'$.decision.bpm')=?`)
+      .get(HYBRID_POLICY, JSON.stringify(beatThisModelSha256.small0), id, basic, proposed) as
+      { sourceSha: string; revision: string; modelSha: string; token: string | null } | undefined;
+    if (!row?.token) return false;
+    commitHybridChoice({ trackId: id, sourceSha: row.sourceSha, revision: row.revision, control: basic, policy: HYBRID_POLICY },
+      proposed, row.token, row.modelSha);
+    return true;
+  }).immediate();
+}
+
+export function undoHybrid(id: string): boolean {
+  return requireDb().transaction(() => undoHybridIncreases({ id }) === 1).immediate();
+}
+
+// One page of either list, each row with what kind of change it is.
+function hybridPage(rows: { id: string; basic: number; proposed: number }[], offset: number, limit: number) {
+  const results = rejectHeld(rows);
+  return { total: results.length, rows: [], hybrid: results.slice(offset, offset + limit)
+    .map(row => ({ ...row, disposition: hybridDisposition(row.basic, row.proposed, 'observed') })) };
+}
+
+export function listSavedHybrid(offset: number, limit: number) {
+  return hybridPage(savedHybridTempos(), offset, limit);
+}
+
+// An undone tempo is listed again. Only a scan and a pick never save it twice.
 export function listHybridResults(offset: number, limit: number) {
   const db = requireDb();
   if (!available()) {
     return { total: 0, hybrid: [], rows: [] };
   }
-  const results = rejectHeld(db.prepare(`SELECT t.id,t.title,t.artist,t.track_bpm AS basic,
+  return hybridPage(db.prepare(`SELECT t.id,t.title,t.artist,t.track_bpm AS basic,
       json_extract(h.evidence_json,'$.decision.bpm') AS proposed
     ${sources} JOIN hybrid_observations h ON ${current}
     WHERE ${eligible()} AND g.model_sha256 IN (SELECT value FROM json_each(?))
-      AND json_extract(h.evidence_json,'$.decision.reason')='observed' AND json_extract(h.evidence_json,'$.undone') IS NULL
-    ORDER BY h.measured_at DESC, t.id`).all(HYBRID_POLICY, JSON.stringify(beatThisModelSha256.small0)) as { id: string; basic: number; proposed: number }[]);
-  return { total: results.length, hybrid: results.slice(offset, offset + limit)
-    .map(row => ({ ...row, disposition: hybridDisposition(row.basic, row.proposed, 'observed') })), rows: [] };
+      AND json_extract(h.evidence_json,'$.decision.reason')='observed'
+    ORDER BY h.measured_at DESC, t.id`).all(HYBRID_POLICY, JSON.stringify(beatThisModelSha256.small0)) as { id: string; basic: number; proposed: number }[], offset, limit);
 }

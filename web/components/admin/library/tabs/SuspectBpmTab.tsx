@@ -45,7 +45,7 @@ export default function SuspectBpmTab() {
   const controls = usePreviewControls();
   const { snap, player, linkFor } = controls;
   const [page, setPage] = useState(0);
-  const [view, setView] = useState<'review' | 'eligible' | 'reviewed' | 'no-beat' | 'hybrid' | 'history'>('review');
+  const [view, setView] = useState<'review' | 'eligible' | 'reviewed' | 'no-beat' | 'hybrid' | 'hybrid-saved' | 'history'>('review');
   const [guardedPicked, setGuardedIncreases] = useState(false);
   const history = view === 'history';
   const reviewed = view === 'reviewed';
@@ -101,7 +101,7 @@ export default function SuspectBpmTab() {
       await query.refetch();
       if (advanced && validScope) await availability.refetch();
       if (path === '/scan') setPage(0);
-      else if (page > 0 && query.data?.rows.length === 1) setPage(page - 1);
+      else if (page > 0 && (query.data?.hybrid ?? query.data?.rows)?.length === 1) setPage(page - 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'BPM request failed.');
     } finally { setPending(false); }
@@ -125,12 +125,17 @@ export default function SuspectBpmTab() {
     });
   }
 
+  function decideHybrid(row: HybridResult, action: 'accept' | 'undo') {
+    player?.stop();
+    void post('/hybrid', { id: row.id, action, basic: row.basic, proposed: row.proposed });
+  }
+
   return (
     <div className="grid min-w-0 gap-4">
       <Card title="BPM Analysis">
         <div className="grid gap-3 text-sm">
           {gridStatus.data?.pickTimeHybrid != null && <p className="text-xs text-muted">
-            Pick-time Hybrid · {gridStatus.data.pickTimeHybrid ? (!gridStatus.data.enabled || gridStatus.data.paused ? 'Paused' : 'Enabled') : 'Off'} · Automatic increases up to 15%
+            Pick-time Hybrid · {gridStatus.data.pickTimeHybrid ? (!gridStatus.data.enabled || gridStatus.data.paused ? 'Paused' : 'Enabled') : 'Off'} · Automatic increases up to 180 BPM
           </p>}
           <label className="flex flex-wrap items-center gap-2">
             <span>Tracks to scan</span>
@@ -149,10 +154,10 @@ export default function SuspectBpmTab() {
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={guardedIncreases} disabled={pending || running || !gridsOn}
                 onChange={e => setGuardedIncreases(e.target.checked)} />
-              Also save guarded Hybrid increases of up to 15%
+              Also save guarded Hybrid increases up to 180 BPM
             </label>
             {gridStatus.data && !gridsOn && <p className="text-xs text-muted">Turn on Beat Grids to use this.</p>}
-            {guardedIncreases && <p className="text-xs text-muted">Applies to this scan only. Bigger jumps, decreases and tempos above 180 BPM remain available for review.</p>}
+            {guardedIncreases && <p className="text-xs text-muted">Applies to this scan only. Near-doubles, decreases and tempos above 180 BPM remain available for review.</p>}
           </div>
           <div className="flex flex-wrap gap-2">
             <Btn tone="solid" disabled={pending || running || !validScope} onClick={() => scan('preview')}>Preview BPM</Btn>
@@ -230,10 +235,11 @@ export default function SuspectBpmTab() {
           {view !== 'review' && !!reviewCount.data?.total && <Btn aria-pressed={false} onClick={() => { setView('review'); setPage(0); }}>Manual Review</Btn>}
           <label className="flex items-center gap-2 text-sm">Advanced views
             <select className="border border-[var(--separator-strong)] bg-bg px-2 py-2"
-              value={['hybrid', 'no-beat', 'reviewed', 'history'].includes(view) ? view : ''}
+              value={['hybrid', 'hybrid-saved', 'no-beat', 'reviewed', 'history'].includes(view) ? view : ''}
               onChange={e => { setView(e.target.value as typeof view); setPage(0); }}>
               <option value="" disabled>Choose a view</option>
               <option value="hybrid">Hybrid Suggestions</option>
+              <option value="hybrid-saved">Saved Hybrid BPMs</option>
               <option value="no-beat">No Suitable Beat</option>
               <option value="reviewed">Reviewed</option>
               <option value="history">Scan History</option>
@@ -243,7 +249,8 @@ export default function SuspectBpmTab() {
         </nav>}>
         <p className="px-3 py-2 text-sm text-muted">
           {{ review: 'Resolve BPM readings that need a decision. Play a track to compare readings or enter and tap your own BPM.',
-            hybrid: 'Inspect optional disagreements between the current BPM and the beat grid. Suggestions are read-only.',
+            hybrid: 'Songs where the beat grid disagrees with the current BPM. Play one to compare or tap along, then accept the ones that are right.',
+            'hybrid-saved': 'Hybrid BPMs that were accepted here or saved automatically. Undo puts the earlier BPM back.',
             eligible: 'These are the saved Librosa previews eligible for a bulk apply. Use Apply eligible changes in Advanced Tools to save them.',
             'no-beat': 'These tracks had no reliable BPM measurement. You can listen to investigate them.',
             reviewed: 'See previous manual decisions and undo an individual decision.',
@@ -272,14 +279,15 @@ export default function SuspectBpmTab() {
 
         </div>}
         {!history && view !== 'review' && query.data?.total === 0 && <p className="p-3 text-sm text-muted">
-          {view === 'hybrid' ? 'No current Hybrid suggestions.' : view === 'no-beat' ? 'No tracks without a suitable beat.' : reviewed ? 'No saved decisions.' : 'No pending previews are eligible to apply.'}
+          {view === 'hybrid' ? 'No current Hybrid suggestions.' : view === 'hybrid-saved' ? 'No saved Hybrid BPMs.' : view === 'no-beat' ? 'No tracks without a suitable beat.' : reviewed ? 'No saved decisions.' : 'No pending previews are eligible to apply.'}
         </p>}
         {view === 'eligible' && !!query.data?.total && <p className="p-3 text-sm text-muted">
           These previews span all scans. To save changes in bulk, select the tracks above and choose Apply eligible changes under Advanced Tools.
         </p>}
         <ul className="divide-y divide-dashed divide-[var(--separator-strong)]">
-          {view === 'hybrid' && query.data?.hybrid?.map(row =>
-            <HybridBpmRow key={row.id} row={row} controls={controls} />)}
+          {(view === 'hybrid' || view === 'hybrid-saved') && query.data?.hybrid?.map(row =>
+            <HybridBpmRow key={row.id} row={row} controls={controls} saved={view === 'hybrid-saved'}
+              disabled={pending || running} onDecide={action => decideHybrid(row, action)} />)}
           {view === 'no-beat' && query.data?.noBeat?.map(row =>
             <li key={row.id} className="px-3 py-2">
               <div className="flex items-center gap-3">
