@@ -142,7 +142,7 @@ export const SECTIONS = [
     // put operators off it. ?section=danger still lands here (SettingsPanel).
     id: 'broadcast', group: 'operations', label: 'Broadcast & mixer',
     hint: 'crossfade · streams · restart', icon: RadioTower,
-    // fadeAtShowEnd belongs here too — SettingsPanel's `ownedKeys` for this
+    // fadeAtShowEnd belongs here too — BroadcastSection's `ownedKeys` for this
     // section's save bar already includes it (Save broadcast & mixer), but this
     // list is what drives the dirty-check that decides whether the save bar
     // shows at all. Without it, toggling "Fade out at a show change" alone
@@ -330,6 +330,7 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   { label: 'Tagger', section: 'library', card: 'Tagger', keywords: 'enabled tagging runs moods genres' },
   { label: 'Beat grids', section: 'library', card: 'Beat grids', keywords: 'legacy whole track beat this downbeats transition backfill remeasure cpu cuda' },
   { label: 'LLM batch size', section: 'library', card: 'Tagger', keywords: 'batch tracks per call seed' },
+  { label: 'Batches at once', section: 'library', card: 'Tagger', keywords: 'parallel concurrency concurrent llm calls faster speed rate limit' },
   { label: 'Provider', section: 'library', card: 'Embedding server', keywords: `embedding ${EMBEDDING_PROVIDER_IDS.join(' ')} inherit` },
   { label: 'Model', section: 'library', card: 'Embedding server', keywords: 'nomic-embed-text embedding model reindex' },
   { label: 'Embedding server URL', section: 'library', card: 'Embedding server', keywords: 'base url host' },

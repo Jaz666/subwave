@@ -42,7 +42,7 @@ const { queue } = await import('../src/broadcast/queue.js');
 const { runArtistGuard, artistRootKey } = await import('../src/broadcast/dj-agent/artist-guard.js');
 
 const here = dirname(fileURLToPath(import.meta.url));
-const SETTINGS_PANEL = join(here, '..', '..', 'web', 'components', 'admin', 'SettingsPanel.tsx');
+const BROADCAST_SECTION = join(here, '..', '..', 'web', 'components', 'admin', 'settings', 'BroadcastSection.tsx');
 
 // A DJ-mode persona, so effectsActive() is true and the prompt offers the kit.
 async function seedDjMode() {
@@ -265,9 +265,9 @@ test('loop diagnostics name the flagged track as the exit owner and its known su
 
 test('the admin form names the same six gestures the controller does', () => {
   // The panel's operator copy must cover the entire shared vocabulary.
-  const src = readFileSync(SETTINGS_PANEL, 'utf8');
+  const src = readFileSync(BROADCAST_SECTION, 'utf8');
   const block = src.match(/const TRANSITION_EFFECT_FIELDS = \[[\s\S]*?\n\] as const/);
-  assert.ok(block, 'SettingsPanel.tsx still declares TRANSITION_EFFECT_FIELDS');
+  assert.ok(block, 'BroadcastSection.tsx still declares TRANSITION_EFFECT_FIELDS');
   const ids = [...block[0].matchAll(/^\s{4}id: '([a-z]+)',$/gm)].map(m => m[1]);
   assert.deepEqual(ids, [...TRANSITION_EFFECTS],
     'the admin form lists every effect, in the controller\'s order');

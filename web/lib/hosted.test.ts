@@ -76,13 +76,21 @@ test('the persona engine picker takes the controller\'s rule from the mirror, no
 // limit. (It can't show the listener number: HostedInfo no longer carries it,
 // which tsc enforces.)
 //
-// `web/` has no DOM test environment, so this parses SettingsPanel.tsx rather
-// than rendering it, the posture of personas/persona-removal.test.ts.
-const panel = ts.createSourceFile(
-  'SettingsPanel.tsx',
-  readFileSync(new URL('../components/admin/SettingsPanel.tsx', import.meta.url), 'utf8'),
+// `web/` has no DOM test environment, so this parses the panel and the sections
+// split out of it rather than rendering them, the posture of
+// personas/persona-removal.test.ts.
+const parse = (path: string) => ts.createSourceFile(
+  path,
+  readFileSync(new URL(`../components/admin/${path}`, import.meta.url), 'utf8'),
   ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX,
 );
+const broadcast = parse('settings/BroadcastSection.tsx');
+const panelFiles = [
+  parse('SettingsPanel.tsx'),
+  parse('settings/ArchivesSection.tsx'),
+  parse('settings/StemsSection.tsx'),
+  broadcast,
+];
 
 function walk(node: ts.Node, visit: (n: ts.Node) => void): void {
   visit(node);
@@ -94,7 +102,7 @@ function walk(node: ts.Node, visit: (n: ts.Node) => void): void {
 // across source lines still reads as one.
 function panelCopy(): string[] {
   const copy: string[] = [];
-  walk(panel, n => {
+  for (const file of panelFiles) walk(file, n => {
     if (ts.isJsxText(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)
       || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n)) {
       const text = n.text.replace(/&apos;/g, '\'').replace(/\s+/g, ' ').trim();
@@ -116,7 +124,7 @@ test('every listener-mount bitrate picker offers only values under the hosted ce
   let fromHosted = false;
   let filtersByCeiling = false;
   const ceiled = new Set<string>();
-  walk(panel, n => {
+  walk(broadcast, n => {
     if (ts.isVariableDeclaration(n) && n.initializer) {
       const init = n.initializer;
       if (ts.isObjectBindingPattern(n.name) && ts.isCallExpression(init)

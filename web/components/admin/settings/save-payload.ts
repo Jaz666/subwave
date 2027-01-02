@@ -1,4 +1,7 @@
-import type { FormState } from './shared';
+import type { FormState, Patch, SettingsFieldErrors } from './shared';
+
+/** Post one of the payloads below, or name its blank number boxes and post nothing. */
+export type SaveBlock = (payload: { patch: Patch; fieldErrors: SettingsFieldErrors }) => void;
 
 // Reject blank numeric fields before saving: Number('') is zero, and JSON.stringify serializes NaN as null.
 function numberFields() {
