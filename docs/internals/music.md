@@ -779,7 +779,24 @@ fine levels, one byte per 25 ms (`FineLevels`). Ten rules:
    A path request carries `stream_url` (`analyzer.analyzeFacets`), and the
    worker reads the path only when `complete: true`. A track planned for the
    whole-file facets alone is never staged at all: no capped download, one URL
-   request. Errors pass through `redact_urls`, because ffmpeg echoes its input
+   request (or the library's own file, below). **A new track is fetched once**
+   (`music/analysis-audio.ts`). Its whole-file facets, its windows, its placed
+   tail and its tempo check each used to ask the music server for themselves, so
+   a file over `ANALYZE_MAX_BYTES` was read in full twice and in part twice more.
+   The pass now stages one WHOLE copy, up to `WHOLE_STAGE_MAX_BYTES` (128 MB, the
+   ceiling a trailing-index MP4 already had), and sends it as `complete: true` to
+   all of them. It stands in for the URL only when the bytes read are the bytes
+   the server declared; no Content-Length, or a longer file, and the copy stops
+   at the cap and the whole-file facets stream, as before. With
+   `MUSIC_LIBRARY_PATH` set and the file proven (`provenLibraryFile`: its path,
+   its size), nothing is fetched: the analyzer reads the file where it lies, or a
+   staged copy of it once the analyzer has said it has no such mount. A library
+   file is never removed (`owned: false`). On eight generated tracks over a
+   3.5 MB/s line: 124 s and 397 MB before, 66 s and 204 MB after, 22 s and no
+   download with the library mounted, and the same figures stored. **It changes
+   what a file over the cap is measured from**: its CLAP windows now span the
+   track, where the capped copy gave only its opening, as a smaller file's
+   always did. A stored vector is not measured again for it. Errors pass through `redact_urls`, because ffmpeg echoes its input
    and a Subsonic URL carries a replayable token. **An input that ends early
    fails both facets, never stores**: ffmpeg exits 0 on a dropped connection
    with what it decoded, and stored, half a track would be a whole-file figure
@@ -843,12 +860,15 @@ fine levels, one byte per 25 ms (`FineLevels`). Ten rules:
    regular analysis run carry the same plan
    over the tracks that need either facet (`wholeFileBackfillPlan`), under the
    same quiet gate and failure rules; it widens only on an analyzer that
-   positively reports the capability. It runs in two slices: first for the
-   tracks the regular pass is about to analyse, so each new track's tail is
-   placed from fresh edges on its one read (the tail facet, below), then, after
-   the regular pass, for the rest of the library, so a library-wide backfill
-   never holds a new track's bpm and key back. A slice that throws is logged
-   and skipped, never fatal to the regular pass. **The lane is on by default,
+   positively reports the capability. It runs in two parts. The tracks the
+   regular pass is about to analyse are measured inside that pass, each just
+   ahead of its own analysis and off the same copy, so a new track's tail is
+   placed from fresh edges on its one read (the tail facet, below). On a sidecar
+   `ANALYZE_WHOLE_FILE_CONCURRENCY` tracks are made ready at once, which also
+   bounds the copies on disk; the local worker is single-flight, so there each
+   waits for its track's turn. Then, after the regular pass, the rest of the
+   library, so a library-wide backfill never holds a new track's bpm and key
+   back. A failure there costs its own figures, never the regular pass. **The lane is on by default,
    and that is an announced upgrade change** (#2585): it is what the waveform
    bars (`GET /library/track/:id/peaks`, `GET /now-playing/peaks`) are drawn
    from, and with it off every station answered `peaks: null` for every track.

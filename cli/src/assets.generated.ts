@@ -1228,6 +1228,9 @@ SITE_URL=
 # and Liquidsoap, in broadcast, opens it. No compose file mounts it for you, so
 # add the volume to both services. Until the mixer has proved it can read the
 # mount every track streams, and the Doctor says so under "library mount".
+# Audio analysis then reads your files too, instead of downloading each one. Mount
+# the library in the analyzer service as well (read-only is enough) and it reads
+# them in place; without that the controller hands it a temporary copy.
 # Note Navidrome's Subsonic \`path\` is built from tags, not read off disk, so it
 # often disagrees with your real folder names (e.g. the API says "Chunga's
 # Revenge" where the folder is "Chunga's Revenge (1970)"). Turn on Settings ->
