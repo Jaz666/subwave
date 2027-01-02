@@ -1,4 +1,5 @@
 """Render a short audition from two source-verified Stem Beats windows."""
+from stem_beats_clock import release_source, release_targets
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
@@ -580,6 +581,99 @@ def _handover(outgoing, timing):
     return float(best) if cost(planned) - cost(best) > 4 * beat else planned
 
 
+def _drum_rise_start(drums, timing, arrival, style="long-blend"):
+    """Bound the incoming drum rise to supported whole bars on the steady clock.
+
+    `drums` starts at incoming entry, while arrival and the ramp use clip time.
+    A bar may omit a hit. Two quiet beats in a bar stop the search, so a single
+    missing hit does not discard a useful passage. Uncertain evidence keeps the
+    four-beat rise. These measurements affect drums alone.
+    """
+    entry = timing["incomingEntryFrame"]
+    period = timing["tempoPeriodSeconds"]
+    short = max(entry / SR, arrival - 4 * period)
+    ramp = timing.get("outgoingRamp")
+    steady = ramp.get("endFrame", 0) if isinstance(ramp, dict) else 0
+    if not isinstance(steady, (int, float)) or not np.isfinite(steady):
+        return short
+    limit = 8 if style == "short-exchange" else 32
+    earliest = max(entry, steady, (arrival - limit * period) * SR)
+
+    def level(start, end):
+        a, b = round(start * SR) - entry, round(end * SR) - entry
+        if a < 0 or b > drums.shape[1] or b <= a:
+            return 0.
+        part = drums[:, a:b]
+        return float(np.sqrt(np.mean(np.square(part, dtype=np.float64))))
+
+    reference = float(np.median([level(arrival + k * period, arrival + (k + 1) * period)
+                                 for k in range(4)]))
+    # Reject numerical residue even when the entire passage is nearly silent.
+    if not np.isfinite(reference) or reference < 1e-4:
+        return short
+    threshold = max(1e-4, reference * MUSIC_STOPPED)
+    beats = 0
+    for count in range(4, limit + 1, 4):
+        start = arrival - count * period
+        if start * SR < earliest - .5:
+            break
+        levels = [level(start + k * period, start + (k + 1) * period) for k in range(4)]
+        if sum(value >= threshold for value in levels) < 3:
+            break
+        beats = count
+    return arrival - beats * period if beats > 4 else short
+
+
+def _competing_drums(outgoing, incoming, timing, start, arrival):
+    """Detect repeated displaced low attacks in the proposed shared passage.
+
+    Missing attacks do not count as conflicts. This only decides whether to
+    extend a rise; it never changes the timing or the chosen cue.
+    """
+    from scipy.signal import butter, find_peaks, sosfiltfilt
+
+    entry, end = timing["incomingEntryFrame"], timing["outgoingEndFrame"]
+    period = timing["tempoPeriodSeconds"]
+    first = max(entry, round(start * SR), 0)
+    last = min(end, round(arrival * SR))
+    hop = max(1, round(.002 * SR))
+    if last - first < hop * 4:
+        return False
+    sos = butter(3, (40, 150), btype="bandpass", fs=SR, output="sos")
+
+    def attacks(part):
+        low = sosfiltfilt(sos, _mono(part))
+        n = len(low) // hop
+        rms = np.sqrt(np.mean(low[:n * hop].reshape(n, hop) ** 2, axis=1))
+        if len(rms) <= 2:
+            return np.empty(0, dtype=int)
+        lag = max(1, round(.010 * SR / hop))
+        rise = rms[lag:] - rms[:-lag]
+        if not len(rise):
+            return np.empty(0, dtype=int)
+        peaks, _ = find_peaks(rise, distance=max(1, round(.120 * SR / hop)),
+                              height=max(1e-6, .12 * float(rise.max())))
+        return peaks + lag
+
+    a = attacks(outgoing[:, first:last])
+    b = attacks(incoming[:, first - entry:last - entry])
+    if not len(a) or not len(b):
+        return False
+    # Mutual nearest attacks can straddle a beat boundary. Limit each peak to
+    # one pair and require coverage of several distinct beats.
+    def nearest(x, y):
+        right = np.minimum(np.searchsorted(y, x), len(y) - 1)
+        left = np.maximum(right - 1, 0)
+        return np.where(abs(x - y[left]) <= abs(x - y[right]), left, right)
+
+    ab, ba = nearest(a, b), nearest(b, a)
+    pairs = [(abs(a[i] - b[j]) * hop / SR, round((arrival - (first + a[i] * hop) / SR) / period))
+             for i, j in enumerate(ab) if ba[j] == i and abs(a[i] - b[j]) * hop / SR < period / 4
+             and first + a[i] * hop >= round(start * SR)]
+    return (len({beat for _, beat in pairs}) >= 4
+            and sum(lag > .030 for lag, _ in pairs) >= .6 * len(pairs))
+
+
 def _mix_beats(outgoing, incoming, timing, style, out_level, in_level, placed=None):
     """The live Stem Beats envelopes, on the planned render clock. `placed`,
     a dict, collects each side's QA_STEMS as mono full-clip arrays for the
@@ -641,6 +735,26 @@ def _mix_beats(outgoing, incoming, timing, style, out_level, in_level, placed=No
                 placed.setdefault("out", {})[name], placed.setdefault("in", {})[name] = o, i
             except Exception:  # noqa: BLE001 - a verifier input, never the render
                 placed["failed"] = True
+    # Choose vocal swaps with the original bed above. Apply only the incoming
+    # drum change afterwards, preserving all other envelopes and decisions.
+    drum_start = _drum_rise_start(incoming["drums"], timing, arrival, style)
+    short_start = max(entry / SR, arrival - 4 * period)
+    if style != "drums-first" and drum_start < short_start:
+        try:
+            conflict = _competing_drums(outgoing["drums"], incoming["drums"], timing, drum_start, arrival)
+        except Exception as e:  # noqa: BLE001 - uncertain measurements keep the short rise
+            _log(f"Stem Beats: drum rise left short ({e})")
+            conflict = True
+        if conflict:
+            drum_start = short_start
+    if drum_start != cross_start:
+        first = max(entry, int(np.floor(min(drum_start, cross_start) * SR)))
+        last = min(frames, int(np.ceil(arrival * SR)) + 1)
+        drum_rhythm = np.clip((time_sec[first:last] - drum_start) / (arrival - drum_start), 0, 1)
+        part = incoming["drums"][:, first - entry:last - entry] * in_level
+        mix[:, first:last] += part * (drum_rhythm - rhythm[first:last])
+        if placed is not None and not placed.get("failed") and "in" in placed:
+            placed["in"]["drums"][first:last] = _mono(part * drum_rhythm)
     if not np.isfinite(mix).all() or float(np.max(np.abs(mix))) < 1e-8:
         raise ValueError("Stem Beats render contains no usable audio")
     return mix, swap, moved
@@ -786,14 +900,11 @@ def render(req):
                 raise ValueError("Native tempo Stem Beats clock does not match its source")
             warped_in = incoming
         else:
-            targets = sorted({release_start, release_end, incoming_frames - 1,
-                              *range(release_start, release_end, round(.05 * SR))})
+            targets = release_targets(release_start, release_end, incoming_frames - 1, timing.get("releaseCurve"))
             anchors = []
             for target in targets:
-                ramp = min(release_end - release_start, max(0, target - release_start))
-                source = rate * min(target, release_start) + rate * ramp + (1 - rate) * ramp * ramp / (2 * (release_end - release_start))
-                source += max(0, target - release_end)
-                anchors.append((round(source), target))
+                source = release_source(target, release_start, release_end, rate, timing.get("releaseCurve"))
+                anchors.append((round(float(source)), target))
             anchors[-1] = (resume - 1, incoming_frames - 1)
             warped_in = _stretch(incoming, incoming_frames, anchors, in_scratch, deadline)
         if out_ramp:
@@ -874,10 +985,7 @@ def incoming_clip_seconds(timing, source_sec):
     # quadratic, so interpolating it this finely is exact to well under a
     # sample, at 1/32 of the memory of a per-frame array.
     target = np.append(np.arange(0, span, 32, dtype=np.float64), float(span))
-    ramp = np.clip(target - rel_start, 0, rel_end - rel_start)
-    source = rate * np.minimum(target, rel_start) + rate * ramp + np.maximum(0, target - rel_end)
-    if rel_end > rel_start:
-        source += (1 - rate) * ramp * ramp / (2 * (rel_end - rel_start))
+    source = release_source(target, rel_start, rel_end, rate, timing.get("releaseCurve"))
     frames = np.asarray(source_sec, dtype=np.float64) * SR
     keep = (frames >= source[0]) & (frames <= source[-1])
     return list((entry + np.interp(frames[keep], source, target)) / SR)

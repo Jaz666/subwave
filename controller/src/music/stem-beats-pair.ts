@@ -3,7 +3,9 @@ import { hitOf } from './blocklist.js';
 import { getTrack } from './library-db.js';
 import { endingKeyFrom, openingKeyFrom, keyCompat, parseCamelot } from './mix.js';
 import { cachedStemBeatsCues } from './whole-beat-grid.js';
-import { liveStemBeatsTiming, planStemBeatsTempo, type StemBeatsTempoMode } from './stem-beats-tempo.js';
+import { selectStemTiming } from './stem-beats-selection.js';
+import { anchorStemBeats } from './stem-beats-anchor.js';
+import { smoothStemTiming } from './stem-beats-smooth.js';
 
 export function planStemBeatsPair(
   outgoingId: string, incomingId: string, occurrence = JSON.stringify([outgoingId, incomingId]),
@@ -15,40 +17,8 @@ export function planStemBeatsPair(
   const outCues = outgoing.cues.outgoing;
   const inCues = incoming.cues.incoming;
   if (!outCues.length || !inCues.length) return { outcome: 'no-cues' as const };
-  const outGridDuration = outgoing.grid.durationMs / 1000;
-  // Grid durations are rounded milliseconds. Use the last definite sample
-  // so a complete recording cannot fail extraction for a sub-ms EOF overrun.
-  const outDuration = (Math.floor((outgoing.grid.durationMs - 0.5) * 44.1) - 1) / 44_100;
-  const inDuration = incoming.grid.durationMs / 1000;
-  let tempoCompatible = false;
-  const candidates = outCues.flatMap(outCue => inCues.flatMap(inCue => {
-    if (!planStemBeatsTempo(outCue.bpm, inCue.bpm, true)) return [];
-    tempoCompatible = true;
-    const modes: StemBeatsTempoMode[] = Math.abs(outCue.bpm / inCue.bpm - 1) < 0.0001
-      ? ['incoming-only'] : ['split', 'incoming-only'];
-    for (const mode of modes) {
-      const phraseEnd = outCue.phraseEndSeconds;
-      const boundedCue = phraseEnd != null && phraseEnd <= outGridDuration + 0.001
-        ? { ...outCue, phraseEndSeconds: Math.min(phraseEnd, outDuration) } : outCue;
-      const fitted = liveStemBeatsTiming(boundedCue, inCue, outDuration, inDuration, mode);
-      if (!fitted) continue;
-      const rampStart = fitted.rampStartSeconds;
-      if (rampStart != null) {
-        const start = outgoing.grid.beatsMs.findIndex(at => at >= rampStart * 1000);
-        const lastBeatMs = outgoing.grid.beatsMs[start + 23];
-        if (start < 0 || lastBeatMs === undefined || lastBeatMs >= outCue.sourceSeconds * 1000) continue;
-      }
-      const { tempo, timing } = fitted;
-      const rampEnd = timing.outgoingRamp?.endFrame
-        ?? outCue.sourceSeconds * timing.sampleRate - timing.outgoingStartSample;
-      const stretch = Math.max(Math.abs(tempo.outgoingRate - 1), Math.abs(tempo.incomingRate - 1));
-      const alignment = Math.abs((timing.handoverFrame - rampEnd) / timing.sampleRate
-        - inCue.sourceSeconds / tempo.incomingRate);
-      return [{ outCue, inCue, tempo, timing, stretch, alignment }];
-    }
-    return [];
-  })).sort((a, b) => a.stretch - b.stretch || a.alignment - b.alignment);
-  const candidate = candidates[0];
+  const { candidate: selected, tempoCompatible } = selectStemTiming(outgoing, incoming);
+  const candidate = selected && anchorStemBeats(selected, outgoing, incoming.grid.durationMs);
   if (!candidate) return { outcome: tempoCompatible ? 'window-unavailable' as const : 'tempo-rejected' as const };
 
   const outTrack = getTrack(outgoingId);
@@ -67,9 +37,10 @@ export function planStemBeatsPair(
     && parseCamelot(outKey) && parseCamelot(inKey) && keyCompat(outKey, inKey) === 0;
   const style = incompatibleBass ? 'short-exchange' as const : requestedStyle;
   const brightness = !incompatibleBass && (slot < 4 || slot === 7);
+  const smooth = smoothStemTiming(selected!, outgoing, incoming);
   return {
     outcome: 'ready' as const, style, brightness,
-    timing: candidate.timing, tempo: candidate.tempo,
+    timing: smooth?.timing ?? candidate.timing, tempo: smooth?.tempo ?? candidate.tempo,
     outgoing: { trackId: outgoingId, revision: outgoing.revision, source: outgoing.grid.source, cue: candidate.outCue },
     incoming: { trackId: incomingId, revision: incoming.revision, source: incoming.grid.source, cue: candidate.inCue },
   };

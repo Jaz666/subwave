@@ -1,3 +1,7 @@
+import { smoothStemTiming } from './stem-beats-smooth.js';
+import { isDeepStrictEqual } from 'node:util';
+import { selectStemTiming } from './stem-beats-selection.js';
+import { stemBeatsTimingCurrent } from './stem-beats-anchor.js';
 import { claimStemCacheGate } from './stem-cache-gate.js';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -96,9 +100,17 @@ export async function withStemBeatsWindows<T>(
       ...incoming, startSample: 0, endSample: timing.incomingResumeSample,
       originalEdgeSamples: timing.clipFrames - timing.releaseEndFrame,
     },
-  }, deadlineMs, () => options.stillCurrent?.() !== false
-    && cachedStemBeatsCues(outgoing.trackId)?.revision === outgoing.revision
-    && cachedStemBeatsCues(incoming.trackId)?.revision === incoming.revision, use, { ...options, cacheFeature: 'stem-beats' });
+  }, deadlineMs, () => {
+    if (options.stillCurrent?.() === false) return false;
+    const currentOut = cachedStemBeatsCues(outgoing.trackId), currentIn = cachedStemBeatsCues(incoming.trackId);
+    if (!currentOut || !currentIn || currentOut.revision !== outgoing.revision || currentIn.revision !== incoming.revision) return false;
+    if ((plan.timing as { releaseCurve?: string }).releaseCurve !== 'smoothstep-16-v1')
+      return stemBeatsTimingCurrent(plan, currentOut, currentIn);
+    const selected = selectStemTiming(currentOut, currentIn).candidate;
+    const fit = selected && smoothStemTiming(selected, currentOut, currentIn);
+    return !!fit && isDeepStrictEqual(fit.timing, plan.timing)
+      && isDeepStrictEqual(selected?.outCue, outgoing.cue) && isDeepStrictEqual(selected?.inCue, incoming.cue);
+  }, use, { ...options, cacheFeature: 'stem-beats' });
 }
 
 export async function withVerifiedStemWindows<T>(

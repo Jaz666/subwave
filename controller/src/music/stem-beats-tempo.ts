@@ -195,16 +195,16 @@ function buildStemBeatsTempoTimeline(
 }
 
 // Match Python round() at exact half samples.
-function roundStemBeatsSample(samples: number): number {
+export function roundStemBeatsSample(samples: number): number {
   const lower = Math.floor(samples);
-  return samples - lower === .5 ? lower + lower % 2 : Math.round(samples);
+  return samples - lower === .5 ? lower + Math.abs(lower % 2) : Math.round(samples);
 }
 
 /** The live splice retains its four-second lead guard and a native bar at the end. */
 export function liveStemBeatsTiming(
   outgoing: { bpm: number; sourceSeconds: number; phraseEndSeconds?: number },
   incoming: { bpm: number; sourceSeconds: number },
-  outDuration: number, inDuration: number, mode: StemBeatsTempoMode,
+  outDuration: number, inDuration: number, mode: StemBeatsTempoMode, releaseBeats = 64,
 ) {
   const tempo = planStemBeatsTempo(outgoing.bpm, incoming.bpm, mode === 'split');
   if (!tempo || tempo.mode !== mode) return null;
@@ -214,7 +214,7 @@ export function liveStemBeatsTiming(
   const plan = buildStemBeatsTempoTimeline(tempo, {
     outgoingCueSeconds:outgoing.sourceSeconds, handoverSeconds:outgoing.phraseEndSeconds ?? outgoing.sourceSeconds,
     incomingCueSeconds:incoming.sourceSeconds, outgoingDurationSeconds:outDuration, incomingDurationSeconds:inDuration,
-    rampBars:8, releaseBeats:64, nativeTailBars:1, seamGuardSeconds:4,
+    rampBars:8, releaseBeats, nativeTailBars:1, seamGuardSeconds:4,
   });
   if (!plan) return null;
   const sampleRate = 44100;
@@ -235,7 +235,7 @@ export function liveStemBeatsTiming(
   return {
     tempo, rampStartSeconds:start,
     timing: { sampleRate, outgoingStartSample, incomingEntryFrame, outgoingEndFrame, handoverFrame,
-      incomingRate:tempo.incomingRate, releaseCurve:'linear-rate' as const, releaseStartFrame:outgoingEndFrame,
+      incomingRate:tempo.incomingRate, releaseCurve:'linear-rate' as 'linear-rate' | 'smoothstep-16-v1', releaseStartFrame:outgoingEndFrame,
       releaseEndFrame, clipFrames:releaseEndFrame + nativeFrames, incomingResumeSample, tempoPeriodSeconds:period,
       ...(start !== null && end !== null ? { outgoingRamp: {
         startFrame:sample(start)-outgoingStartSample, endFrame:sample(end)-outgoingStartSample,
