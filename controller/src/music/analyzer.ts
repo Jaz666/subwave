@@ -20,7 +20,7 @@ import { parseLoudnessCurve, type LoudnessCurve } from './loudness-curve.js';
 import { parseFineLevels, type FineLevels } from './fine-levels.js';
 import { parseWholeLoudnessCurve, type WholeLoudnessCurve } from './whole-loudness-curve.js';
 import { parseBeatGridProvenance, type BeatGridProvenance, type BeatGridSource, type WholeTrackBeatGrid } from '../schemas/beat-grid.js';
-import { Mp4IndexProbe, stagingLimit } from './mp4-index.js';
+import { MP4_STAGE_MAX_BYTES, Mp4IndexProbe, stagingLimit } from './mp4-index.js';
 
 // A structural span over the track, in ms. Contiguous over the analysed
 // window; the first is the intro/leading section.
@@ -261,7 +261,24 @@ function parseAudioEmbedding(v: unknown): number[] | null {
 const ANALYZE_MAX_BYTES = envInt('ANALYZE_MAX_BYTES', 12 * 1024 * 1024, { min: 1 });
 // Staging dir for pre-fetched audio, under the shared state dir so the path the
 // controller writes resolves to the same file inside the sidecar.
-const ANALYZE_TMP_DIR = `${config.stateRoot}/analyze-tmp`;
+export const ANALYZE_TMP_DIR = `${config.stateRoot}/analyze-tmp`;
+export const stagingPath = (songId: string): string => `${ANALYZE_TMP_DIR}/${encodeURIComponent(songId)}.audio`;
+// The most a copy asked for WHOLE is staged to: the most any copy already was. A
+// pass holds a few at once, so this bounds the disk it takes, and a longer file
+// (an hour's mix) would cost the worker a decode it never had to make. That one
+// is staged to the cap, and its whole-file facets stream the URL.
+export const WHOLE_STAGE_MAX_BYTES = MP4_STAGE_MAX_BYTES;
+
+// What a sidecar said it cannot read (path_unavailable): the operator's music
+// mount, the staging dir. Learned from the first refusal, for this process.
+let libraryUnreadable = false;
+let stagingUnreadable = false;
+export const canReadLibraryFiles = (): boolean => !libraryUnreadable;
+export const canReadStaging = (): boolean => !stagingUnreadable;
+function notePathUnavailable(path: string): void {
+  if (path.startsWith(`${ANALYZE_TMP_DIR}/`)) stagingUnreadable = true;
+  else libraryUnreadable = true;
+}
 
 function localConfigured(): boolean {
   const { python, workerScript } = config.analyzer;
@@ -749,7 +766,7 @@ async function sidecarReachable(): Promise<boolean> {
   return false;
 }
 
-class AnalyzerPathUnavailableError extends Error {
+export class AnalyzerPathUnavailableError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'AnalyzerPathUnavailableError';
@@ -1131,14 +1148,21 @@ function subsonicErrorMessage(body: string): string {
 // whose index lies past the cap is read on to its end instead: its prefix
 // cannot be opened (mp4-index.ts, #2782). Throws on any error; the caller falls
 // back to the url path for that one track.
+//
+// `whole` reads past the cap to the end of a file whose declared length fits
+// under WHOLE_STAGE_MAX_BYTES. The answer's own `whole` is true only when the
+// bytes read are the bytes declared: a whole-file measurement trusts nothing less.
 export async function downloadCapped(
   songId: string,
-): Promise<{ path: string; complete: boolean }> {
+  { whole = false }: { whole?: boolean } = {},
+): Promise<{ path: string; complete: boolean; whole: boolean }> {
   mkdirSync(ANALYZE_TMP_DIR, { recursive: true });
-  const dest = `${ANALYZE_TMP_DIR}/${encodeURIComponent(songId)}.audio`;
+  const dest = stagingPath(songId);
   const url = subsonic.getRawStreamUrl(songId);
   const ac = new AbortController();
-  const t = setTimeout(() => ac.abort(), config.analyzer.requestTimeoutMs);
+  const t = setTimeout(() => ac.abort(), whole
+    ? Math.max(config.analyzer.requestTimeoutMs, config.analyzer.wholeFileTimeoutMs)
+    : config.analyzer.requestTimeoutMs);
   try {
     recordHttpAttempt('stream', 'analysis-download');
     const res = await fetch(url, {
@@ -1164,13 +1188,16 @@ export async function downloadCapped(
     let limit = ANALYZE_MAX_BYTES;
     const index = new Mp4IndexProbe();
     const declared = parseInt(res.headers.get('content-length') || '', 10);
+    // One past the end, so a read that gets there has not hit its limit.
+    const readWhole = whole && Number.isFinite(declared) && declared < WHOLE_STAGE_MAX_BYTES;
     async function* capped() {
       for await (const chunk of res.body as AsyncIterable<Uint8Array>) {
         read += chunk.length;
         index.push(chunk);
         yield chunk;
         if (read < limit) continue;
-        const further = stagingLimit(limit, index.needs(), Number.isFinite(declared) ? declared : null);
+        const further = readWhole ? declared + 1
+          : stagingLimit(limit, index.needs(), Number.isFinite(declared) ? declared : null);
         if (read >= further) return; // enough audio for the window
         limit = further;
       }
@@ -1190,7 +1217,7 @@ export async function downloadCapped(
     // A read that hit the cap stopped early, so the tail is missing. Exactly
     // cap bytes counts as incomplete too: that only skips outro analysis,
     // never mis-measures it.
-    return { path: dest, complete: read < limit };
+    return { path: dest, complete: read < limit, whole: read < limit && read === declared };
   } catch (err) {
     // Drop the staging file on every failure: createWriteStream truncates
     // `dest` into existence, and only the success path hands a path back for
@@ -1230,7 +1257,8 @@ export async function analyzePathWithUrlFallback(
     return await analyzePath(localPath, opts);
   } catch (err) {
     if (!(err instanceof AnalyzerPathUnavailableError)) throw err;
-    if (!pathFallbackWarned) {
+    notePathUnavailable(localPath);
+    if (!pathFallbackWarned && !canReadStaging()) {
       pathFallbackWarned = true;
       console.error(
         '[analyze] analyzer cannot read controller staging paths; using URL downloads ' +
@@ -1341,6 +1369,9 @@ export interface FacetRequestOpts {
   // Tail facet also carries the outro's vocal ranges (Demucs on the tail only).
   tailVocals?: boolean;
   complete?: boolean;
+  // false: a path the backend cannot read throws AnalyzerPathUnavailableError,
+  // for a caller with something better to offer than the stream URL.
+  urlFallback?: boolean;
   // The request's deadline. Omitted, the pass's ANALYZE_REQUEST_TIMEOUT_MS.
   timeoutMs?: number;
   deadlineMs?: number;
@@ -1661,6 +1692,8 @@ export async function analyzeFacets(
   songId: string,
   opts: FacetRequestOpts,
   localPath?: string,
+  // As analyzePathWithUrlFallback's: told when the URL was read instead.
+  onUrlFallback?: () => void,
 ): Promise<FacetAnalysis> {
   const body: Record<string, unknown> = { facets: opts.facets };
   if (opts.skipTrackBpm) body.skip_track_bpm = true;
@@ -1682,6 +1715,9 @@ export async function analyzeFacets(
     }, timeoutMs, opts.deadlineMs);
   } catch (err) {
     if (!(err instanceof AnalyzerPathUnavailableError)) throw err;
+    notePathUnavailable(localPath);
+    if (opts.urlFallback === false) throw err;
+    onUrlFallback?.();
     return facetRequest({ url, ...body }, timeoutMs, opts.deadlineMs);
   }
 }

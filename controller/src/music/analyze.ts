@@ -6,6 +6,7 @@ import { claimStemCacheGate } from './stem-cache-gate.js';
 import { readFile, rm } from 'node:fs/promises';
 import * as db from './library-db.js';
 import * as analyzer from './analyzer.js';
+import { libraryAudio, releaseAudio, trackAudio, type TrackAudio } from './analysis-audio.js';
 import * as subsonic from './subsonic.js';
 import * as settings from '../settings.js';
 import { config } from '../config.js';
@@ -406,15 +407,17 @@ async function runAnalysisPassWithGate(opts: AnalyzeOptions): Promise<AnalyzeSta
   // switched on, or after a loudness version bump) still runs after the
   // regular pass, so it never holds a new track's bpm/key back for hours. A failing slice costs its own figures,
   // never the regular pass.
+  //
+  // Each is measured just ahead of its own analysis, inside the regular pass,
+  // off the one copy both read (analysis-audio.ts). As a slice of its own it
+  // had to fetch every file, and the pass then fetched each again.
   const wholeFile = opts.wholeFileBackfill ?? wholeFileWanted();
-  const lead = await runWholeFileBackfill({
-    on: wholeFile, limit: opts.limit, ids: servedScope(opts.limit, (n) => db.needsAnalysisIds(n)), label: 'for the tracks about to be analysed', noticeSkip: false,
-  });
-  const stats = await runAnalysisPassOnce(opts);
+  const leadPlan = await planWholeFileLead(wholeFile, opts.limit);
+  const { wholeFile: lead, ...stats } = await runAnalysisPassOnce(opts, leadPlan);
   // The rest of the library (ids: every track that needs the facets); the one
   // slice that says when the analyzer cannot measure them.
   const rest = stats.available
-    ? await runWholeFileBackfill({ on: wholeFile, limit: opts.limit, ids: undefined, label: '', noticeSkip: true })
+    ? await runWholeFileBackfill(wholeFile, opts.limit)
     : null;
   // Last, so it sees the edges both slices just measured. Not gated on the
   // whole-file switch: it reads only edges already stored, whichever run
@@ -432,31 +435,38 @@ async function runAnalysisPassWithGate(opts: AnalyzeOptions): Promise<AnalyzeSta
   return out;
 }
 
-// One slice of the whole-file backfill. `ids` limits it to those tracks
-// (undefined: every track that needs the facets); `label` names the slice in
-// the log line; `noticeSkip` says the analyzer-cannot-measure notice, once per
-// run.
-async function runWholeFileBackfill({ on, limit, ids, label: what, noticeSkip }: {
-  on: boolean;
-  limit: number | undefined;
-  ids: readonly string[] | undefined;
-  label: string;
-  noticeSkip: boolean;
-}): Promise<AnalyzeStats['wholeFile'] | null> {
+// The whole-file facets of the tracks the regular pass is about to analyse, for
+// that pass to measure as it reaches each. null when there are none, or when
+// planning failed: that costs these figures, never the pass.
+async function planWholeFileLead(on: boolean, limit: number | undefined): Promise<AcousticsPlan | null> {
   if (!on) return null;
-  if (ids && ids.length === 0) return null;
+  const ids = servedScope(limit, (n) => db.needsAnalysisIds(n));
+  if (ids.length === 0) return null;
   try {
     if (!(await analyzer.isAvailable().catch(() => false))) return null;
     const plan = await wholeFileBackfillPlan(limit, ids, on);
+    return plan?.items.length ? plan : null;
+  } catch (err) {
+    logEvent('warning', `Whole-file loudness + edges failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+// The whole-file backfill over every track that still needs the facets, after
+// the regular pass. It says the analyzer-cannot-measure notice, once per run.
+async function runWholeFileBackfill(on: boolean, limit: number | undefined): Promise<AnalyzeStats['wholeFile'] | null> {
+  if (!on) return null;
+  try {
+    if (!(await analyzer.isAvailable().catch(() => false))) return null;
+    const plan = await wholeFileBackfillPlan(limit, undefined, on);
     if (!plan) return null;
     const skipped = plan.byFacet.reduce((n, c) => n + (c.skipped['no-whole-file'] ?? 0), 0);
     if (skipped > 0 && plan.items.length === 0) {
-      // Said once per run, by the slice after the regular pass.
-      if (noticeSkip) logEvent('warning', wholeFileSkipNotice(analyzer.wholeFileAvailable()));
+      logEvent('warning', wholeFileSkipNotice(analyzer.wholeFileAvailable()));
       return null;
     }
     if (plan.items.length === 0) return null;
-    logEvent('info', `Whole-file loudness + edges${what ? ` ${what}` : ''}: ${plan.items.length.toLocaleString('en-GB')} tracks to measure`);
+    logEvent('info', `Whole-file loudness + edges: ${plan.items.length.toLocaleString('en-GB')} tracks to measure`);
     const whole = await runAnalysisPassOnce({ plan });
     return { analyzed: whole.analyzed, failed: whole.failed, scope: whole.scope };
   } catch (err) {
@@ -465,7 +475,54 @@ async function runWholeFileBackfill({ on, limit, ids, label: what, noticeSkip }:
   }
 }
 
-async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeStats> {
+// Failure stamps held back until the pass proves it may hand them out: a
+// success flushes the buffer, the systemic guard tripping discards it. One per
+// lane, so a run of failures is a run of the same kind of work.
+function failureLedger() {
+  // Failures since the last success in THIS pass: bad file vs bad pass.
+  let consecutive = 0;
+  let pending: Array<{ id: string; reason: string }> = [];
+  const flush = () => {
+    for (const f of pending) {
+      try {
+        db.recordAnalysisFailure(f.id, f.reason);
+      } catch (stampErr: any) {
+        // Never let bookkeeping end the pass.
+        console.error(`[analyze] ${f.id} failure stamp failed: ${stampErr?.message || stampErr}`);
+      }
+    }
+    pending = [];
+  };
+  return {
+    // A trailing failure run shorter than the systemic threshold never met a
+    // success, but nothing proved the pass unhealthy either, so those stamps
+    // land when the pass ends.
+    flush,
+    success() {
+      // A success proves the buffered failures were about their files.
+      flush();
+      consecutive = 0;
+    },
+    failure(id: string, reason: string) {
+      consecutive += 1;
+      if (failureCountsAgainstTrack(consecutive)) {
+        pending.push({ id, reason });
+      } else if (consecutive === SYSTEMIC_FAILURE_RUN + 1) {
+        logEvent(
+          'warning',
+          `${SYSTEMIC_FAILURE_RUN + 1} tracks in a row failed to analyse — treating this as a fault ` +
+            'in the pass rather than the files (is the music backend reachable?), so these failures ' +
+            'are not counted against any track until one analyses successfully again',
+        );
+        pending = [];
+      }
+    },
+  };
+}
+
+// `leadPlan`: whole-file facets to measure for a track just before its own
+// analysis (planWholeFileLead). Its counts come back as `wholeFile`.
+async function runAnalysisPassOnce(opts: AnalyzeOptions = {}, leadPlan: AcousticsPlan | null = null): Promise<AnalyzeStats> {
   if (!(await analyzer.isAvailable())) {
     // The only two things resolveBackend() consults, named by their env vars.
     console.log('[analyze] no analysis backend (ANALYZE_URL sidecar / ANALYZE_PYTHON venv) — skipping');
@@ -616,22 +673,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   let failed = 0;
   let orderedDone = 0;
   let lastProgressAt = 0;
-  // Failures since the last success in THIS pass: bad file vs bad pass.
-  let consecutiveFailures = 0;
-  // Failure stamps held back until the pass proves it may hand them out: a
-  // success flushes the buffer, the systemic guard tripping discards it.
-  let pendingFailureStamps: Array<{ id: string; reason: string }> = [];
-  const flushFailureStamps = () => {
-    for (const f of pendingFailureStamps) {
-      try {
-        db.recordAnalysisFailure(f.id, f.reason);
-      } catch (stampErr: any) {
-        // Never let bookkeeping end the pass.
-        console.error(`[analyze] ${f.id} failure stamp failed: ${stampErr?.message || stampErr}`);
-      }
-    }
-    pendingFailureStamps = [];
-  };
+  const ledger = failureLedger();
   let audioEmbedded = 0;
   let vocalAnalyzed = 0;
   // Only the quiet-clock state lives here, so it carries across tracks.
@@ -649,20 +691,84 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   let audioMetaStamped = false;
   const audioModelLabel = AUDIO_MODEL_LABEL;
 
-  // Concurrent sidecar jobs stage only AFTER admission, so a quiet-time pause
-  // never keeps downloading work that has not started.
-  type Prefetch = Promise<{ path: string; complete: boolean } | { err: any } | { unstaged: true }>;
+  // The tracks this pass reaches that also get their whole-file facets here.
+  const lead = new Map<string, db.AnalysisFacet[]>();
+  if (leadPlan && (await analyzer.facetsAvailable()) === true) {
+    const inScope = new Set(ids);
+    for (const i of leadPlan.items) if (inScope.has(i.id)) lead.set(i.id, i.facets.filter(db.isAnalysisFacet));
+  }
+  if (lead.size > 0) {
+    logEvent('info', `Whole-file loudness + edges for the tracks about to be analysed: ${lead.size.toLocaleString('en-GB')} tracks to measure`);
+  }
+  const leadStats = { analyzed: 0, failed: 0, scope: lead.size };
+  const leadLedger = failureLedger();
+
+  // One wait at a time: a few tracks are made ready at once, and they pause and
+  // resume together.
+  let quietWait: Promise<void> | null = null;
+  const quiet = () => quietWait ??= waitForQuiet(quietGate, { done: orderedDone, total: ids.length })
+    .finally(() => { quietWait = null; });
+
+  type Staged = TrackAudio | { err: any } | { unstaged: true };
+  interface Prepared { audio: Staged; leadDue: boolean }
+  const readsWholeFile = (f: readonly db.AnalysisFacet[] | undefined) => !!f?.some((x) => db.WHOLE_FILE_FACETS.includes(x));
   // A track planned for the whole-file facets alone is never staged: the
-  // analyzer streams the whole file itself, and the capped copy (up to
-  // ANALYZE_MAX_BYTES) would be read for nothing.
+  // analyzer streams the whole file itself (or reads the library's own), and a
+  // copy would be written for nothing.
   const wholeFileOnly = (songId: string) => {
     const f = useFacets ? plannedFacets.get(songId) : undefined;
     return !!f && f.length > 0 && f.every((x) => db.WHOLE_FILE_FACETS.includes(x));
   };
-  const prefetch = (songId: string): Prefetch =>
-    wholeFileOnly(songId)
-      ? Promise.resolve({ unstaged: true as const })
-      : analyzer.downloadCapped(songId).then((r) => r, (err) => ({ err }));
+  const stage = async (songId: string): Promise<Staged> => {
+    try {
+      if (wholeFileOnly(songId)) return libraryAudio(songId) ?? { unstaged: true };
+      const whole = (lead.has(songId) || (useFacets && readsWholeFile(plannedFacets.get(songId)))) && analyzer.canReadStaging();
+      return await trackAudio(songId, { whole });
+    } catch (err) {
+      return { err };
+    }
+  };
+  // A track made ready ahead of its turn. Its whole-file facets are measured
+  // here on a sidecar, which runs them outside the analyze pool; the local
+  // worker is single-flight, so there they wait for the track's own turn.
+  const prepare = async (songId: string): Promise<Prepared> => {
+    if (!lead.has(songId)) return { audio: await stage(songId), leadDue: false };
+    try {
+      // Gated here too, so a quiet-time pause never keeps reading ahead.
+      await quiet();
+    } catch (err) {
+      return { audio: { err }, leadDue: false };
+    }
+    const audio = await stage(songId);
+    if (backend !== 'sidecar') return { audio, leadDue: true };
+    if (await measureLead(songId, audio)) return { audio, leadDue: false };
+    // The analyzer has no library mount: a copy it can read, and ask again.
+    const copy = await stage(songId);
+    await measureLead(songId, copy);
+    return { audio: copy, leadDue: false };
+  };
+  // A failure costs these figures, never the track's own analysis. False only
+  // when the analyzer could not read a library file where it lies.
+  const measureLead = async (songId: string, audio: Staged): Promise<boolean> => {
+    // Not audio at all: the track's own analysis says so, once.
+    if ('err' in audio && audio.err instanceof analyzer.NonAudioResponseError) return true;
+    const file = 'path' in audio && audio.whole ? audio : null;
+    try {
+      const r = await runFacetTrack(songId, lead.get(songId)!, file?.path ?? null, file ? true : undefined,
+        { urlFallback: !file || file.owned });
+      if (r.kind === 'analyzed') {
+        leadStats.analyzed += 1;
+        leadLedger.success();
+      }
+    } catch (err: any) {
+      if (file && !file.owned && err instanceof analyzer.AnalyzerPathUnavailableError) return false;
+      leadStats.failed += 1;
+      const reason = String(err?.message || err);
+      console.error(`[analyze] ${songId} whole-file facets failed: ${reason}`);
+      leadLedger.failure(songId, reason);
+    }
+    return true;
+  };
 
   type TrackWorkResult = { kind: 'skipped' } | {
     kind: 'analyzed';
@@ -682,10 +788,12 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
 
   const runFacetTrack = async (
     id: string,
+    facets: db.AnalysisFacet[],
     localPath: string | null,
     localComplete: boolean | undefined,
+    { urlFallback }: { urlFallback?: boolean } = {},
   ): Promise<TrackWorkResult> => {
-    const facets = plannedFacets.get(id)!;
+    let viaUrl = !localPath;
     // A tail measured on its own also brings the outro's vocal ranges when the
     // station uses vocal activity — otherwise the vocal facet turns head-only
     // and the regular vocal backfill would chase these tracks forever.
@@ -701,14 +809,15 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
       id,
       {
         facets: requestedFacets, skipTrackBpm: requestedFacets.includes('head'), tailVocals: tailVocals && !lyricVocal, complete: localComplete,
-        tailWindow,
+        tailWindow, urlFallback,
       },
       localPath ?? undefined,
+      () => { viaUrl = true; },
     ) : null;
     const source: db.FacetSource =
       res?.source.kind === 'capped-download' ? (res.source.complete === false ? 'capped' : 'url')
-        // Whole-file facets alone: the analyzer streamed the URL itself.
-        : res?.source.kind === 'whole-file' ? 'url'
+        // Whole-file facets alone: a whole local file, or the URL it streamed.
+        : res?.source.kind === 'whole-file' ? (viaUrl ? 'url' : 'full')
         : localComplete === true ? 'full' : localComplete === false ? 'capped' : 'unknown';
 
     const w: db.FacetWrite = { source, preserveTailTempo, tailUnplaced: facets.includes('tail') && !tailWindow };
@@ -826,7 +935,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
 
   const runTrack = async (
     id: string,
-    downloadPromise?: Prefetch,
+    prepared: Promise<Prepared> = prepare(id),
   ): Promise<TrackWorkResult> => {
     const want = planned.get(id);
     const embeddingOnly = want
@@ -834,9 +943,10 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
       : analysisModeForTrack(id, fullAnalysisIds, audioBackfill) === 'embedding-only';
     let localPath: string | null = null;
     let localComplete: boolean | undefined;
+    const { audio: settled, leadDue } = await prepared;
 
     try {
-      const settled = await (downloadPromise ?? prefetch(id));
+      if (leadDue) await measureLead(id, settled);
       if ('err' in settled) {
         const err: any = settled.err;
         // A non-audio response (stale library entry) is not retryable by url.
@@ -848,7 +958,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
         localComplete = settled.complete;
       }
       if (useFacets && plannedFacets.has(id)) {
-        return await runFacetTrack(id, localPath, localComplete);
+        return await runFacetTrack(id, plannedFacets.get(id)!, localPath, localComplete);
       }
       // embed:true lazy-loads CLAP on the backend; omitted when audio is off so
       // it keeps its env-driven default.
@@ -952,7 +1062,7 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
       return { kind: 'analyzed', audioEmbedded: storedAudio, vocalAnalyzed: storedVocal };
     } finally {
       // Best-effort, regardless of outcome.
-      if (localPath) await rm(localPath, { force: true }).catch(() => {});
+      if ('path' in settled) await releaseAudio(settled);
     }
   };
 
@@ -966,27 +1076,14 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
         analyzed += 1;
         if (outcome.value.audioEmbedded) audioEmbedded += 1;
         if (outcome.value.vocalAnalyzed) vocalAnalyzed += 1;
-        // A success proves the buffered failures were about their files.
-        flushFailureStamps();
-        consecutiveFailures = 0;
+        ledger.success();
       }
     } else {
       failed += 1;
-      consecutiveFailures += 1;
       const err: any = outcome.reason;
       const reason = String(err?.message || err);
       console.error(`[analyze] ${id} failed: ${reason}`);
-      if (failureCountsAgainstTrack(consecutiveFailures)) {
-        pendingFailureStamps.push({ id, reason });
-      } else if (consecutiveFailures === SYSTEMIC_FAILURE_RUN + 1) {
-        logEvent(
-          'warning',
-          `${SYSTEMIC_FAILURE_RUN + 1} tracks in a row failed to analyse — treating this as a fault ` +
-            'in the pass rather than the files (is the music backend reachable?), so these failures ' +
-            'are not counted against any track until one analyses successfully again',
-        );
-        pendingFailureStamps = [];
-      }
+      ledger.failure(id, reason);
     }
     const done = index + 1;
     orderedDone = done;
@@ -1008,9 +1105,8 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
   // A plan of whole-file facets alone runs in the sidecar's own lane (no
   // model, one CPU thread per file), so it may go wider than the analyze pool.
   const wholeFileLane = !!plan && useFacets && plan.items.length > 0 && plan.items.every(i => wholeFileOnly(i.id));
-  const requestedConcurrency = wholeFileLane
-    ? Math.min(config.analyzer.wholeFileConcurrency, analyzer.wholeFileConcurrency() ?? config.analyzer.wholeFileConcurrency)
-    : config.analyzer.concurrency;
+  const wholeFileWidth = Math.min(config.analyzer.wholeFileConcurrency, analyzer.wholeFileConcurrency() ?? config.analyzer.wholeFileConcurrency);
+  const requestedConcurrency = wholeFileLane ? wholeFileWidth : config.analyzer.concurrency;
   const effectiveConcurrency = backend === 'sidecar' ? requestedConcurrency : 1;
   if (backend === 'local' && requestedConcurrency > 1) {
     logEvent(
@@ -1019,17 +1115,30 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
     );
   }
 
+  // How many tracks are made ready behind the one being analysed: one download,
+  // or the whole-file lane's width while that lane rides this pass. Each may
+  // hold a whole copy, so this also bounds the staging dir.
+  const ahead = lead.size > 0 && backend === 'sidecar' ? wholeFileWidth : 1;
+  const ready = new Map<number, Promise<Prepared>>();
+  let nextReady = 0;
+  const readyUpTo = (index: number) => {
+    for (; nextReady < ids.length && nextReady <= index; nextReady++) ready.set(nextReady, prepare(ids[nextReady]));
+  };
+  const takeReady = (index: number) => {
+    const p = ready.get(index);
+    ready.delete(index);
+    return p;
+  };
+
   if (effectiveConcurrency === 1) {
-    // One-ahead prefetch, rejections settled immediately so none floats as an
-    // unhandled rejection during the compute window.
-    let inflight: Prefetch | null = prefetch(ids[0]);
+    readyUpTo(0);
     for (let i = 0; i < ids.length; i++) {
-      await waitForQuiet(quietGate, { done: i, total: ids.length });
-      const current = inflight;
-      inflight = i + 1 < ids.length ? prefetch(ids[i + 1]) : null;
+      await quiet();
+      const current = takeReady(i);
+      readyUpTo(i + ahead);
       let outcome: DispatchOutcome<TrackWorkResult>;
       try {
-        outcome = { status: 'fulfilled', value: await runTrack(ids[i], current ?? undefined) };
+        outcome = { status: 'fulfilled', value: await runTrack(ids[i], current) };
       } catch (reason) {
         outcome = { status: 'rejected', reason };
       }
@@ -1039,15 +1148,19 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
     logEvent('info', `Analyzer concurrency: ${effectiveConcurrency} in-flight sidecar jobs`);
     await dispatchAnalysis(ids, {
       concurrency: effectiveConcurrency,
-      beforeStart: () => waitForQuiet(quietGate, { done: orderedDone, total: ids.length }),
-      run: (id) => runTrack(id),
+      beforeStart: quiet,
+      run: (id, index) => {
+        // Without the whole-file lane a job stages only AFTER admission, so a
+        // quiet-time pause never keeps downloading work that has not started.
+        if (lead.size > 0) readyUpTo(index + ahead);
+        return runTrack(id, takeReady(index));
+      },
       onOutcome: commitOutcome,
     });
   }
 
-  // A trailing failure run shorter than the systemic threshold never met a
-  // success, but nothing proved the pass unhealthy either, so those stamps land.
-  flushFailureStamps();
+  ledger.flush();
+  leadLedger.flush();
 
   // Best-effort sweep of the staging dir in case a prefetch left an orphan.
   await rm(`${config.stateRoot}/analyze-tmp`, { recursive: true, force: true }).catch(() => {});
@@ -1073,5 +1186,8 @@ async function runAnalysisPassOnce(opts: AnalyzeOptions = {}): Promise<AnalyzeSt
       (vocalAnalyzed > 0 ? `, ${vocalAnalyzed.toLocaleString('en-GB')} vocal` : '') +
       (failed > 0 ? ` · ${failed.toLocaleString('en-GB')} failed` : ''),
   );
-  return { available: true, backend, analyzed, failed, scope: ids.length, audioEmbedded, vocalAnalyzed };
+  return {
+    available: true, backend, analyzed, failed, scope: ids.length, audioEmbedded, vocalAnalyzed,
+    ...(lead.size > 0 ? { wholeFile: leadStats } : {}),
+  };
 }

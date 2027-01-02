@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { stemBeatsCuesSchema, parseStemBeatsEvidence, type StemBeatsEvidence } from './stem-beats-evidence.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { statSync } from 'node:fs';
 import { logEvent } from '../observability/events.js';
 import * as settings from '../settings.js';
 import {
@@ -35,6 +34,7 @@ import { decodeWholeBeatGrid, encodeWholeBeatGrid, parseStoredWholeBeatGrid } fr
 import { stemBeatsDanceGenres } from './stem-beats-eligibility.js';
 import { barStructuresReady, getDb, getDbNonce, getTrack, getTrackLite, placedTailVersion, requireDb, statementFor, stemBeatsCuesReady, writeFacetResults } from './library-db.js';
 import { clearTransitionRefreshDue } from './library-db/tracks.js';
+import { provenLibraryFile } from './analysis-audio.js';
 import { requestBeatGridCoverageRefresh } from './beat-grid-coverage.js';
 import * as subsonic from './subsonic.js';
 import { bindBlendRetag } from './library-db/blend-retag.js';
@@ -103,20 +103,6 @@ function sameSnapshot(a: TrackSnapshot, b: TrackSnapshot | undefined): boolean {
 // timing on air.
 export function wholeBeatGridEnabled(): boolean {
   return settings.get().audio.wholeTrackBeatGrids === true;
-}
-
-// The analyzer reads in this container, so this is findLibraryFile(), never
-// getLocalPath(), whose proof is the mixer's. A file at another size is not
-// the recording the library row describes: the URL route measures that one.
-function localAudioPath(row: TrackSnapshot | undefined, trackId: string): string | null {
-  if (!row?.path || row.bytes == null || !row.title) return null;
-  const path = subsonic.findLibraryFile({ id: trackId, path: row.path, size: row.bytes, title: row.title });
-  if (!path) return null;
-  try {
-    return statSync(path).size === row.bytes ? path : null;
-  } catch {
-    return null;
-  }
 }
 
 function savedGridFor(
@@ -495,7 +481,7 @@ export async function prepareWholeBeatGrid(
   const dbNonce = getDbNonce();
   const isCurrent = () => dbNonce === getDbNonce() && sameSnapshot(before, snapshot(trackId));
   const cached = refresh ? null : savedGridFor(before);
-  const path = localAudioPath(before, trackId);
+  const path = provenLibraryFile(before, trackId);
 
   preparing = true;
   try {
@@ -822,7 +808,7 @@ export async function prepareHalfBarDrop(
     slotHeld = false;
   };
   try {
-    const path = localAudioPath(before, trackId);
+    const path = provenLibraryFile(before, trackId);
     let added: ReturnType<typeof evidenceOf> = {};
     if (due) {
       const measured = await measureHalfBarDrop(trackId, grid.source, due.line, path, undefined, due.kicks);
