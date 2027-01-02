@@ -142,7 +142,7 @@ export const SECTIONS = [
     // put operators off it. ?section=danger still lands here (SettingsPanel).
     id: 'broadcast', group: 'operations', label: 'Broadcast & mixer',
     hint: 'crossfade · streams · restart', icon: RadioTower,
-    // fadeAtShowEnd belongs here too — SettingsPanel's `ownedKeys` for this
+    // fadeAtShowEnd belongs here too — BroadcastSection's `ownedKeys` for this
     // section's save bar already includes it (Save broadcast & mixer), but this
     // list is what drives the dirty-check that decides whether the save bar
     // shows at all. Without it, toggling "Fade out at a show change" alone
