@@ -476,7 +476,7 @@ test('a narrow single-genre library cannot fabricate a Deep Discovery rarity cor
 test('an empty library stops before spending a model call', async () => {
   db.pruneMissingTracks(new Set());
   library.stats({ fresh: true });
-  await assert.rejects(prepareTakeoverPreview(request()), /no available genre palette/);
+  await assert.rejects(prepareTakeoverPreview(request()), /Check the library connection and indexing/);
   assert.equal(modelCalls, 0);
   assert.equal(settings.get().scheduleOverride, null);
 });
@@ -642,4 +642,22 @@ test('an unavailable schedule file leaves the previous settings published', asyn
   }
   await settings.update({ station: 'Schedule recovered' });
   assert.equal(settings.get().station, 'Schedule recovered');
+});
+
+test('a library walked but never mood-tagged can plan every template', async () => {
+  await settings.update({ personas: [persona, guest] });
+  db.pruneMissingTracks(new Set());
+  for (let index = 0; index < 240; index++) {
+    db.upsertTrackMeta(`untagged-${index}`, { title: `Song ${index}`, artist: `Artist ${index}`, genres: [index < 40 ? 'Folk' : 'Other'], year: 1982, duration: 240 });
+  }
+  library.stats({ fresh: true });
+  assert.deepEqual(library.stats().byGenre, {}, 'nothing is tagged');
+  for (const template of SHOW_GENERATION_TEMPLATES) {
+    planningTemplate = template;
+    const generated = await generateAcceptedShowPlan({ template, planningPrompt: '', nameMode: 'random', customName: '',
+      configuration: 'untagged', minimumCoverage: null, artistSpacing: 25, show: { id: 'fixture' },
+      cast: { hostPersonaId: persona.id, guestPersonaIds: template === 'common-ground' ? [guest.id] : [] },
+      occurrence: { id: `untagged-${template}`, showId: 'fixture', source: 'scheduled', startsAt: epoch, endsAt: epoch + 3600_000 } });
+    assert.deepEqual(generated.genres, template === 'outside-comfort-zone' ? ['Other'] : ['Folk'], template);
+  }
 });

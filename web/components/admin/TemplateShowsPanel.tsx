@@ -166,7 +166,7 @@ export default function TemplateShowsPanel() {
               shelf. Click a template to choose its host, guests and episode-name rules before dragging, or click a slot to adjust it later.
             </p>
             <p className="mt-2 max-w-[68ch] text-[11px] leading-[1.6] text-muted">
-              Episode plans are prepared for the next 48 hours. Preparation runs daily at 05:00 station time,
+              Episode plans are prepared for the next 48 hours. Preparation runs every hour,
               on startup, and after saving the week or changing a slot’s host or guests. Slots further ahead
               stay scheduled and get a plan when a preparation run reaches them. Accepted plans are kept on restart.
               Takeovers are prepared when you select them.

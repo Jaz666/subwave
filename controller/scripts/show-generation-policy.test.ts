@@ -127,8 +127,10 @@ test('an outage is asked about again, further apart and as the episode starts; a
   assert.deepEqual([1, 2, 3, 4, 5, 9].map(n => (next(n)! - now) / 60_000), [1, 60, 120, 240, 360, 360]);
   assert.equal(next(3, undefined, now + 30 * 60_000), now + 30 * 60_000, 'never later than the airing');
   assert.equal(next(3, undefined, now - HOUR), now + 2 * HOUR, 'already airing: the plain wait');
-  for (const code of ['persona-readiness', 'library-fit', 'library-coverage'] as const) {
-    assert.equal(next(2, new ShowPlanningError(code, 'no')), null);
+  assert.equal(next(2, new ShowPlanningError('persona-readiness', 'no')), null, 'editing the persona starts a new count');
+  for (const code of ['library-fit', 'library-coverage'] as const) {
+    assert.equal(next(2, new ShowPlanningError(code, 'no')), now + 6 * HOUR, 'music can be added with no edit to the show');
+    assert.equal(next(5, new ShowPlanningError(code, 'no'), now + HOUR), now + HOUR);
   }
   assert.equal(next(2, new ShowPlanningError('library-unavailable', 'down')), now + HOUR);
 });

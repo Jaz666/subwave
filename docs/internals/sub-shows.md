@@ -20,11 +20,16 @@ It records nothing and uses no attempt, an accepted plan is still served, and
 the next hourly run catches up, which is why the sweep is hourly and not daily.
 Takeover previews and Regenerate are operator presses and ask no gate.
 
-A failed episode is tried again after a minute. After the second failure, a
-verdict on the station's own setup (no musical detail in the Soul, too little
-matching music) is final until that setup changes, because asking again buys
-the same answer. Any other failure, such as a model that was down, is retried
-after 1, 2, 4 and then every 6 hours, and once more as the episode starts.
+A failed episode is tried again after a minute. After the second failure, a Soul
+with no musical detail is final until the persona is edited. Too little matching
+music is retried every 6 hours, because tagging or adding music changes nothing
+in the show itself. Any other failure, such as a model that was down, is retried
+after 1, 2, 4 and then every 6 hours. Both are tried once more as the episode
+starts.
+
+The genres offered to the planner are counted over every indexed track, the same
+pool the finished plan is checked against. Mood tags are not needed: a library
+that has been walked but never tagged can still plan an episode.
 
 A random host is drawn per episode, but the stored show still needs a
 `personaId`, so it holds whichever persona came first. `util/public-show.ts`

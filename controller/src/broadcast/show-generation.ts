@@ -162,9 +162,23 @@ export function discoveryGenreCounts(names: string[], tracks: readonly { genres?
   return Object.fromEntries(names.map(name => [name, counts.get(normGenre(name)) ?? 0]));
 }
 
+// The palette is counted over every indexed track, the pool an accepted plan is
+// checked against. `library.stats().byGenre` counts only mood-tagged tracks, so a
+// station that has not tagged its library was told it had no genres at all.
+function indexedGenreCounts(tracks: readonly { genres?: readonly string[] | null; genre?: string | null }[]): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const track of tracks) {
+    for (const tag of new Set(track.genres?.length ? track.genres : track.genre ? [track.genre] : [])) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+  return Object.fromEntries(counts);
+}
+
 export async function loadDiscoveryGenreCounts(): Promise<Record<string, number>> {
   await library.load();
-  return discoveryGenreCounts(Object.keys(library.stats().byGenre ?? {}), library.candidateFilterTracks());
+  const tracks = library.candidateFilterTracks();
+  return discoveryGenreCounts(Object.keys(indexedGenreCounts(tracks)), tracks);
 }
 
 export function showGenreChoices(byGenre: Record<string, number>, template: string, repertoireEstimate = 1) {
@@ -217,20 +231,19 @@ export async function generateShowPlan(input: GeneratedShowInput): Promise<Gener
   }));
   const knownUnready = evidencePersonas.filter(persona => !persona.musicLean && (!persona.soul || DJ_SOULS.includes(persona.soul))).map(persona => persona.name);
   if (knownUnready.length) throw musicalDetailError(knownUnready);
-  let libraryStats: ReturnType<typeof library.stats> | null = null;
+  let tracks: ReturnType<typeof library.candidateFilterTracks> = [];
   try {
     await library.load();
-    libraryStats = library.stats();
-  } catch { /* Report unavailable coverage below; do not guess library suitability. */ }
-  const indexedGenreCounts = libraryStats?.byGenre as Record<string, number> | undefined;
-  const byGenre = input.template === 'deep-discovery' && libraryStats
-    ? discoveryGenreCounts(Object.keys(indexedGenreCounts ?? {}), library.candidateFilterTracks())
-    : indexedGenreCounts;
+    tracks = library.candidateFilterTracks();
+  } catch { /* Reported next; do not guess library suitability. */ }
+  if (!tracks.length) throw new ShowPlanningError('library-unavailable', 'Music library information is unavailable. Check the library connection and indexing, then try again.');
+  const indexed = indexedGenreCounts(tracks);
+  const byGenre = discovery ? discoveryGenreCounts(Object.keys(indexed), tracks) : indexed;
   // The model needs artist breadth as well as track totals: an album-sized
   // genre can pass track coverage while making the spacing setting impossible.
-  const artistsByGenre = new Map(Object.keys(byGenre ?? {}).map(name => [normGenre(name), new Set<string>()]));
+  const artistsByGenre = new Map(Object.keys(byGenre).map(name => [normGenre(name), new Set<string>()]));
   const runsByTag = new Map<string, string[]>();
-  for (const track of library.candidateFilterTracks()) {
+  for (const track of tracks) {
     const artist = artistRootKey(track.artist ?? '');
     if (!artist) continue;
     for (const tag of track.genres?.length ? track.genres : track.genre ? [track.genre] : []) {
@@ -239,14 +252,14 @@ export async function generateShowPlan(input: GeneratedShowInput): Promise<Gener
       for (const key of runs) artistsByGenre.get(key)!.add(artist);
     }
   }
-  const artistCounts = Object.fromEntries(Object.keys(byGenre ?? {}).map(name => [name, artistsByGenre.get(normGenre(name))!.size]));
+  const artistCounts = Object.fromEntries(Object.keys(byGenre).map(name => [name, artistsByGenre.get(normGenre(name))!.size]));
   const repertoireEstimate = discovery ? Math.max(1, Math.ceil(requiredTracks / 2))
     : input.minimumCoverage ?? Math.max(1, Math.ceil((input.occurrence.endsAt - input.occurrence.startsAt) / 240_000));
   const discoveryAnchors = discovery ? [...existingShows.flatMap(show => show.genres),
-    ...Object.keys(byGenre ?? {}).filter(genre => tagCoversGenre(`${host.soul} ${host.musicLean}`, normGenre(genre)))] : [];
-  const discoveryOptions = discovery ? discoveryPalette(byGenre ?? {}, repertoireEstimate, discoveryAnchors, Math.random, { counts: artistCounts, minimum: requiredArtists }) : null;
+    ...Object.keys(byGenre).filter(genre => tagCoversGenre(`${host.soul} ${host.musicLean}`, normGenre(genre)))] : [];
+  const discoveryOptions = discovery ? discoveryPalette(byGenre, repertoireEstimate, discoveryAnchors, Math.random, { counts: artistCounts, minimum: requiredArtists }) : null;
   if (discoveryOptions && !discoveryOptions.core.length) throw libraryFitError('Deep Discovery needs meaningfully less-represented genres, but this catalogue has no smaller genre pools to explore.');
-  const genreChoices = discoveryOptions?.choices ?? showGenreChoices(byGenre ?? {}, input.template, repertoireEstimate);
+  const genreChoices = discoveryOptions?.choices ?? showGenreChoices(byGenre, input.template, repertoireEstimate);
   const recentGenres = new Set(input.recentGenreHistory?.flatMap(plan => plan.genres.map(normGenre)) ?? []);
   const freshDiscoveryCoreCount = discoveryOptions?.choices.filter(genre => genre.tracks <= discoveryOptions.ceiling
     && !recentGenres.has(normGenre(genre.name))).length ?? 0;
@@ -256,9 +269,8 @@ export async function generateShowPlan(input: GeneratedShowInput): Promise<Gener
     && (!avoidRecentDiscoveryGenres || !recentGenres.has(normGenre(genre.name)))
     && (!(outside || timeCapsule) || !umbrellaGenres.has(normGenre(genre.name)))
     && (!outside || artistCounts[genre.name] >= requiredArtists));
-  if (!libraryStats) throw new ShowPlanningError('library-unavailable', 'Music library information is unavailable. Check the library connection and indexing, then try again.');
   if (!choices.length) throw libraryFitError('The indexed library has no available genre palette supporting this template.');
-  const counts = byGenre ?? {};
+  const counts = byGenre;
   const paletteEntry = (genre: typeof choices[number]) => `${genre.name} [${genre.tracks} tracks; ${artistCounts[genre.name]} artists]`;
   const moods = moodNames;
   const estimate = Math.max(1, Math.ceil((input.occurrence.endsAt - input.occurrence.startsAt) / 240_000));

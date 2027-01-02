@@ -25,17 +25,20 @@ const HOUR_MS = 60 * MINUTE_MS;
 const LONGEST_WAIT_MS = 6 * HOUR_MS;
 
 // When to try again after `attempts` failures in a row on one configuration, or
-// null to wait for the operator. The second try comes after a minute. After
-// that a verdict on the station's own setup (a persona with no musical detail,
-// too little matching music) is final until that setup changes, because asking
-// again buys the same answer. Anything else, such as a model or library that
-// was down, is worth asking again, further apart each time and once more as the
-// episode starts, so an outage never strands a slot.
+// null to wait for the operator. The second try comes after a minute. After that
+// a persona with no musical detail is final: the persona is in the episode's
+// configuration, so the edit that fixes it starts a new count. The library is
+// not, so too little matching music is asked about again, at the longest wait
+// because one try can cost six calls. Anything else, such as a model or library
+// that was down, is asked again further apart each time. Both get one more try
+// as the episode starts.
 export function nextGenerationAttemptAt(
   { error, attempts, now, startsAt }: { error: unknown; attempts: number; now: number; startsAt: number },
 ): number | null {
   if (attempts < 2) return now + MINUTE_MS;
-  if (error instanceof ShowPlanningError && error.code !== 'library-unavailable') return null;
-  const at = now + Math.min(LONGEST_WAIT_MS, HOUR_MS * 2 ** (attempts - 2));
+  const verdict = error instanceof ShowPlanningError ? error.code : null;
+  if (verdict === 'persona-readiness') return null;
+  const at = now + (verdict === 'library-fit' || verdict === 'library-coverage'
+    ? LONGEST_WAIT_MS : Math.min(LONGEST_WAIT_MS, HOUR_MS * 2 ** (attempts - 2)));
   return startsAt > now ? Math.min(at, startsAt) : at;
 }
